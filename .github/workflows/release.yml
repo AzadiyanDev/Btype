@@ -1,0 +1,103 @@
+name: Release Btype (Linux & Windows)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v1.0.0)'
+        required: false
+        default: 'v1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows (NSIS .exe + MSI)
+            os: windows-latest
+            bundles: 'nsis,msi'
+          - name: Linux (.deb + .rpm + .AppImage)
+            os: ubuntu-22.04
+            bundles: 'deb,rpm,appimage'
+
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout Btype
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+
+      - name: Install Linux Tauri & packaging dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libasound2-dev \
+            libx11-dev \
+            libxtst-dev \
+            libssl-dev \
+            rpm
+
+      - name: Install frontend dependencies
+        run: pnpm --dir apps/desktop install --frozen-lockfile || pnpm --dir apps/desktop install
+
+      - name: Fetch offline Persian + English TinyASR & Silero VAD models
+        shell: bash
+        run: |
+          chmod +x scripts/fetch-models.sh
+          ./scripts/fetch-models.sh
+
+      - name: Verify Rust tests & clippy
+        run: |
+          cargo test --workspace
+          cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build & Publish Btype Installers
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: apps/desktop
+          tagName: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag || 'v1.0.0' }}
+          releaseName: 'Btype ${{ github.ref_type == ''tag'' && github.ref_name || inputs.tag || ''v1.0.0'' }}'
+          releaseBody: |
+            ## Btype — Offline Real-Time Persian & English Voice-to-Text
+
+            All installers bundle the **Persian (`fa.tzf.gz`)**, **Bilingual English + Persian (`en-fa.tzf.gz`)**, and **Silero VAD (`silero_vad.onnx.gz`)** models for 100% offline dictation right after installation.
+
+            ### Downloads
+            - **Windows 10/11:** Download `Btype_*_x64-setup.exe` (recommended) or `.msi` and run the installer.
+            - **Fedora / RHEL / Nobara:** `sudo dnf install ./Btype-*.x86_64.rpm`
+            - **Ubuntu / Debian / Pop!_OS:** `sudo apt install ./Btype_*_amd64.deb`
+            - **Universal Linux:** Download `Btype_*_amd64.AppImage`, `chmod +x`, and launch.
+          releaseDraft: false
+          prerelease: false
+          args: --bundles ${{ matrix.bundles }}

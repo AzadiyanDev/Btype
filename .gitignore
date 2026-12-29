@@ -1,0 +1,22 @@
+# Build artifacts
+/target
+apps/desktop/dist
+apps/desktop/node_modules
+apps/desktop/src-tauri/target
+apps/desktop/src-tauri/gen
+*.tsbuildinfo
+
+# Bundled large ML models (fetched cleanly via scripts/fetch-models.sh or CI release workflow)
+apps/desktop/src-tauri/resources/models/*.tzf
+apps/desktop/src-tauri/resources/models/*.tzf.gz
+apps/desktop/src-tauri/resources/models/*.onnx
+apps/desktop/src-tauri/resources/models/*.onnx.gz
+
+# Local scratch, tool state, and review captures
+.impeccable/review/
+.claude/
+.claude-flow/
+.swarm/
+.DS_Store
+Thumbs.db
+*.log

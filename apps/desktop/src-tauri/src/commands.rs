@@ -1,0 +1,286 @@
+use crate::config::{AppConfig, AppConfigPatch, AudioSettingsPatch};
+use crate::error::AppError;
+use crate::history::{ExportFormat, HistoryItem, HistoryQuery, SaveHistoryItemInput};
+use crate::hotkeys::probe_platform_capabilities;
+use crate::AppState;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::sync::Arc;
+use tauri::ipc::Channel;
+use tauri::{AppHandle, State, WebviewWindow};
+use voice_core::{AudioDeviceInfo, AudioTelemetry, ModelInfo, PipelineState};
+
+/// Origin of a dictation trigger (`hotkey`, `tray`, `studio`, `cli`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DictationSource {
+    Hotkey,
+    #[serde(skip)]
+    PushToTalk,
+    Tray,
+    #[default]
+    Studio,
+    Cli,
+}
+
+/// Runtime STT engine status snapshot matching `apps/desktop/src/shared/types.ts`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineStatusDto {
+    pub backend: String,
+    pub active_model_id: Option<String>,
+    pub active_model_name: Option<String>,
+    pub loaded: bool,
+    pub estimated_ram_mb: u32,
+    pub state: PipelineState,
+    pub supported_languages: Vec<String>,
+    pub rnnoise_active: bool,
+}
+
+/// Host OS, display server, injector ladder, and portal diagnostics matching `types.ts`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlatformCapabilitiesDto {
+    pub os: String,
+    pub display_server: String,
+    pub active_injector_tier: String,
+    pub available_injector_tiers: Vec<String>,
+    pub supports_auto_type: bool,
+    pub supports_active_window_query: bool,
+    pub wayland_portal_status: String,
+    pub cli_trigger_command: String,
+    pub nvidia_detected: bool,
+    pub dmabuf_disabled: bool,
+    pub default_clipboard_restore_delay_ms: u32,
+}
+
+// ============================================================================
+// 23 Canonical Tauri v2 Commands
+// ============================================================================
+
+/// 1. Attaches a targeted 60 Hz telemetry stream for the calling window (`overlay` or `studio`).
+#[tauri::command]
+pub fn subscribe_telemetry(
+    window: WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    on_event: Channel<AudioTelemetry>,
+) -> Result<(), AppError> {
+    state.register_telemetry_channel(window.label().to_string(), on_event);
+    Ok(())
+}
+
+/// 2. Starts live microphone capture and streaming dictation.
+#[tauri::command]
+pub fn start_dictation(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    source: Option<DictationSource>,
+) -> Result<(), AppError> {
+    state.start_dictation(&app, source.unwrap_or(DictationSource::Studio))
+}
+
+/// 3. Gracefully stops capture, runs `SttSession::finish()`, and flushes pending commits.
+#[tauri::command]
+pub fn stop_dictation(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<(), AppError> {
+    state.stop_dictation(&app)
+}
+
+/// 4. Aborts the active dictation session immediately without injecting tentative draft text.
+#[tauri::command]
+pub fn cancel_dictation(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<(), AppError> {
+    state.cancel_dictation(&app)
+}
+
+/// 5. Returns active STT backend, model metadata, RAM estimate, and current pipeline state.
+#[tauri::command]
+pub fn get_engine_status(state: State<'_, Arc<AppState>>) -> EngineStatusDto {
+    state.engine_status()
+}
+
+/// 6. Lists all discovered local `.tzf`/`.tzf.gz` model packs plus the built-in mock engine.
+#[tauri::command]
+pub fn list_models(state: State<'_, Arc<AppState>>) -> Result<Vec<ModelInfo>, AppError> {
+    state.list_models()
+}
+
+/// 7. Loads a local model pack by ID and hot-swaps it into `CorePipeline`.
+#[tauri::command]
+pub fn load_model(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    model_id: String,
+) -> Result<ModelInfo, AppError> {
+    state.load_model(&app, &model_id)
+}
+
+/// 8. Unloads any active TinyASR weights (releasing ~46 MB RAM) and reverts to lightweight mock.
+#[tauri::command]
+pub fn unload_model(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<ModelInfo, AppError> {
+    state.unload_model(&app)
+}
+
+/// 9. Validates and copies a local `.tzf`, `.tzf.gz`, or `silero_vad.onnx` file into the model directory.
+#[tauri::command]
+pub fn import_model(state: State<'_, Arc<AppState>>, path: String) -> Result<ModelInfo, AppError> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::InvalidArgument("path must not be empty".into()));
+    }
+    state.import_model(&PathBuf::from(trimmed))
+}
+
+/// 10. Lists available `cpal` audio capture input devices.
+#[tauri::command]
+pub fn list_audio_devices() -> Result<Vec<AudioDeviceInfo>, AppError> {
+    voice_core::list_input_devices().map_err(AppError::from)
+}
+
+/// 11. Selects the active `cpal` input device (`None` = OS system default).
+#[tauri::command]
+pub fn set_audio_device(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    device_id: Option<String>,
+) -> Result<(), AppError> {
+    let was_mic_test = state.pipeline.is_mic_test_active();
+    state.apply_config_patch(
+        &app,
+        AppConfigPatch {
+            audio: Some(AudioSettingsPatch {
+                device_id: Some(device_id),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    )?;
+    if was_mic_test {
+        let _ = state.start_mic_test();
+    }
+    Ok(())
+}
+
+/// 12. Starts live 60 Hz mic DSP telemetry without waking STT inference.
+#[tauri::command]
+pub fn start_mic_test(state: State<'_, Arc<AppState>>) -> Result<(), AppError> {
+    state.start_mic_test()
+}
+
+/// 13. Stops live mic test capture.
+#[tauri::command]
+pub fn stop_mic_test(state: State<'_, Arc<AppState>>) -> Result<(), AppError> {
+    state.stop_mic_test();
+    Ok(())
+}
+
+/// 14. Returns the current persistent user configuration.
+#[tauri::command]
+pub fn get_config(state: State<'_, Arc<AppState>>) -> Result<AppConfig, AppError> {
+    Ok(state.current_config())
+}
+
+/// 15. Applies a partial config patch, persists atomically, and broadcasts `vtot://config-updated`.
+#[tauri::command]
+pub fn update_config(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    patch: AppConfigPatch,
+) -> Result<AppConfig, AppError> {
+    state.apply_config_patch(&app, patch)
+}
+
+/// 16. Reports OS, display server, active injector tier, Wayland portal status, and GPU settings.
+#[tauri::command]
+pub fn get_platform_capabilities() -> PlatformCapabilitiesDto {
+    probe_platform_capabilities()
+}
+
+/// 17. Queries SQLite FTS5 transcript history with Persian/Arabic/digit folding.
+#[tauri::command]
+pub fn list_history(
+    state: State<'_, Arc<AppState>>,
+    query: Option<HistoryQuery>,
+) -> Result<Vec<HistoryItem>, AppError> {
+    state.history.list(&query.unwrap_or_default())
+}
+
+/// 18. Saves a transcript entry into SQLite FTS5 history.
+#[tauri::command]
+pub fn save_history_item(
+    state: State<'_, Arc<AppState>>,
+    input: SaveHistoryItemInput,
+) -> Result<HistoryItem, AppError> {
+    state.history.save_item(input)
+}
+
+/// 19. Soft-deletes a history record so the Studio undo toast can restore it.
+#[tauri::command]
+pub fn delete_history_item(state: State<'_, Arc<AppState>>, id: String) -> Result<(), AppError> {
+    let deleted = state.history.delete_item(&id)?;
+    if !deleted {
+        return Err(AppError::NotFound(format!("history item '{id}' not found")));
+    }
+    Ok(())
+}
+
+/// 20. Restores a previously soft-deleted history record (undo toast).
+#[tauri::command]
+pub fn restore_history_item(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> Result<HistoryItem, AppError> {
+    state
+        .history
+        .restore_item(&id)?
+        .ok_or_else(|| AppError::NotFound(format!("history item '{id}' not found")))
+}
+
+/// 21. Exports matching non-deleted transcript history as `.txt`, `.md`, or `.json` text.
+#[tauri::command]
+pub fn export_history(
+    state: State<'_, Arc<AppState>>,
+    format: ExportFormat,
+    query: Option<HistoryQuery>,
+) -> Result<String, AppError> {
+    let exported = state
+        .history
+        .export(format, &query.unwrap_or_default(), None)?;
+    Ok(exported.content)
+}
+
+/// 22. Toggles overlay cursor-event pass-through for manual screen repositioning.
+#[tauri::command]
+pub fn set_overlay_drag_mode(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    unlocked: bool,
+) -> Result<(), AppError> {
+    state.set_overlay_drag_mode(&app, unlocked)
+}
+
+/// 23. Hides the frameless overlay window once its WebGL2 dissolve animation finishes.
+#[tauri::command]
+pub fn hide_overlay_window(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), AppError> {
+    state.hide_overlay_if_idle(&app);
+    Ok(())
+}
+
+/// 24. Permanently clears all transcripts from local SQLite history.
+#[tauri::command]
+pub fn clear_history(state: State<'_, Arc<AppState>>) -> Result<usize, AppError> {
+    state.history.clear_all()
+}
+
+/// 25. Resets persistent user configuration back to factory defaults.
+#[tauri::command]
+pub fn reset_config(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<AppConfig, AppError> {
+    state.reset_config(&app)
+}

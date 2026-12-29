@@ -1,0 +1,115 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Btype",
+  "version": "1.0.0",
+  "identifier": "dev.azadiyan.btype",
+  "mainBinaryName": "btype",
+  "build": {
+    "beforeDevCommand": "pnpm dev",
+    "devUrl": "http://127.0.0.1:1420",
+    "beforeBuildCommand": "pnpm build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "withGlobalTauri": false,
+    "windows": [
+      {
+        "label": "studio",
+        "url": "index.html",
+        "title": "Btype",
+        "width": 960,
+        "height": 640,
+        "minWidth": 820,
+        "minHeight": 540,
+        "visible": true,
+        "decorations": true,
+        "resizable": true,
+        "backgroundColor": "#111113"
+      },
+      {
+        "label": "overlay",
+        "url": "overlay.html",
+        "title": "Btype Overlay",
+        "width": 140,
+        "height": 140,
+        "transparent": true,
+        "decorations": false,
+        "shadow": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "focus": false,
+        "focusable": false,
+        "visible": false,
+        "resizable": false
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob:; connect-src ipc: http://ipc.localhost"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "category": "Utility",
+    "shortDescription": "Offline real-time Persian & English voice-to-text",
+    "longDescription": "Btype is a 100% offline real-time Persian and English voice-to-text desktop app with native ZWNJ typography, zero-clipboard direct typing, and a 60 Hz WebGL2 Liquid Ring overlay.",
+    "copyright": "Copyright (c) 2026 AzadiyanDev",
+    "icon": [
+      "icons/32x32.png",
+      "icons/64x64.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "resources": [
+      "resources/models/fa.tzf.gz",
+      "resources/models/en-fa.tzf.gz",
+      "resources/models/silero_vad.onnx.gz"
+    ],
+    "linux": {
+      "deb": {
+        "depends": [
+          "python3",
+          "python3-gi",
+          "gir1.2-ibus-1.0",
+          "wl-clipboard",
+          "xclip",
+          "ydotool"
+        ],
+        "section": "utils",
+        "priority": "optional",
+        "postInstallScript": "packaging/linux-postinst.sh"
+      },
+      "rpm": {
+        "depends": [
+          "python3",
+          "python3-gobject-base",
+          "ibus-libs",
+          "wl-clipboard",
+          "xclip",
+          "ydotool",
+          "libayatana-appindicator-gtk3"
+        ],
+        "postInstallScript": "packaging/linux-postinst.sh"
+      },
+      "appimage": {
+        "bundleMediaFramework": false
+      }
+    },
+    "windows": {
+      "webviewInstallMode": {
+        "type": "embedBootstrapper"
+      },
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": ["English"],
+        "displayLanguageSelector": false
+      },
+      "wix": {
+        "language": "en-US"
+      }
+    }
+  }
+}

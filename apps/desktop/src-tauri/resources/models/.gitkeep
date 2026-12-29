@@ -1,0 +1,4 @@
+# Models are staged here at build time via `scripts/fetch-models.sh` (or `.ps1`):
+# - fa.tzf.gz
+# - en-fa.tzf.gz
+# - silero_vad.onnx.gz
