@@ -36,17 +36,22 @@ Most desktop voice-to-text tools either ship your audio to the cloud, lag behind
 
 ## Features
 
-- **100% Offline & Private** — Zero outbound network calls, zero accounts, zero telemetry. Both **Persian (`fa.tzf.gz`, 5.5 FLEURS WER)**, **Bilingual English + Persian (`en-fa.tzf.gz`)**, and **Silero VAD** are bundled right inside the installer and route automatically when you switch between `FA`, `EN`, and `Auto`.
+- **100% Offline & Zero-Stall Real-Time Streaming** — Zero outbound network calls, zero accounts, zero telemetry. Both **Persian (`fa.tzf.gz`, 5.5 FLEURS WER)**, **Bilingual English + Persian (`en-fa.tzf.gz`)**, and **Silero VAD** are bundled inside every installer and route automatically across `FA`, `EN`, and `Auto`. A frontier-anchored live stabilizer with dwell promotion and proactive silence rollover streams words smoothly with no mid-sentence freezes.
 - **Zero-Clipboard Direct Typing (`Auto-Type`)**
-  - **Linux (GNOME Wayland & X11):** Dynamic `IBus` engine (`IBus.Engine.commit_text()`) inserts full Unicode Persian, ZWNJ (`U+200C`), English, and mixed BiDi text straight into GTK, Qt, Electron, Chrome, Firefox, and terminals without ever touching your clipboard or polluting `clipboard-indicator` / Klipper / CopyQ.
+  - **Linux (GNOME Wayland & X11):** Session-pinned dynamic `IBus` engine (`IBus.Engine.commit_text()`) inserts full Unicode Persian, ZWNJ (`U+200C`), English, and mixed BiDi text straight into GTK, Qt, Electron, Chrome, Firefox, and terminals without stealing focus or touching your clipboard (`clipboard-indicator` / Klipper / CopyQ).
   - **Linux (Hyprland / Sway / wlroots):** Native `wtype` (`zwp_virtual_keyboard_v1`).
   - **Windows 10/11:** Native Win32 `SendInput` (`KEYEVENTF_UNICODE`) with terminal-aware fallback.
   - **Explicit `Clipboard-Safe` fallback:** Preserves images/files, attaches history-exclusion hints (`x-kde-passwordManagerHint` / Win32 clipboard-history flags), and restores your clipboard safely.
-- **First-Class Persian Typography & Bilingual UI**
-  - Microsecond idempotent ZWNJ (`نیم‌فاصله`) normalization (`می شود` → `می‌شود`, `خانه ها` → `خانه‌ها`, silent-ه «است» guard).
-  - Persian & English spoken punctuation and formatting commands (`نقطه`, `ویرگول`, `خط جدید`, `comma`, `new line`) + custom replacement rules (`گیت هاب` → `GitHub`).
+- **Publication-Grade Persian & English Editorial Typography Engine**
+  - **Persian Orthography:** Microsecond idempotent ZWNJ (`نیم‌فاصله`) normalization (`می شود` → `می‌شود`, `خانه ها` → `خانه‌ها`, silent-ه «است» guard), Academy compound words (`به‌طور`, `هیچ‌کس`, `بی‌دلیل`, `برنامه‌نویسی`, `نرم‌افزار`), invisible/tatweel cleanup, context-aware Persian punctuation (`،؛؟`), and balanced `«»` / `()` spacing.
+  - **English Orthography & Technical Casing:** Smart sentence/newline/`"I"` capitalization (protecting URLs, `camelCase`, `snake_case`, version strings, paths, and CLI flags), unambiguous contractions (`dont` → `don't`), 130+ canonical tech vocabulary terms (`GitHub`, `TypeScript`, `PostgreSQL`, `FastAPI`, `Kubernetes`), smart `?`/`؟`/`.` auto end-punctuation, and hesitation/stutter cleanup that preserves Persian reduplications and phone numbers/OTPs.
+  - **4 Curated Writing Style Profiles:** Instant switching between **Standard**, **Formal**, **Casual**, and **Code** from Studio, Live Studio, or the System Tray.
+  - **30+ Bilingual Voice Commands & Custom Dictionary:** Spoken punctuation, balanced quotes/guillemets/brackets, bullets, tabs, headings, and paragraphs in Persian & English, plus one-click starter packs (`Persian Tech`, `Persian Formal`, `English Dev`) and JSON import/export.
+- **Power-User Studio & System Controls**
+  - Live Rust-backed **Formatting Sandbox**, live word/char/WPM counter, and one-click **Re-format** in Live Studio.
+  - Configurable **Decoding Speed/Accuracy** profiles (`Fastest`, `Balanced`, `Max Accuracy`), native **Launch at Login** autostart (Linux XDG & Windows HKCU), and full **Settings JSON Export/Import**.
   - Full interface switching between **English (LTR)** and **Persian (`فارسی`, RTL)** plus **Dark**, **Light**, and **System** themes.
-- **60 Hz WebGL2 Liquid Ring Overlay** — Frameless, click-through, audio-reactive floating ring (`Crimson Liquid`, `Obsidian Mercury`, `Cyan Pulse`) with optional live captions and zero-CPU idle sleep.
+- **React-Free 60 Hz WebGL2 Liquid Ring Overlay (`< 26 KB` gz)** — Frameless, click-through, audio-reactive floating ring (`Crimson Liquid`, `Obsidian Mercury`, `Cyan Pulse`) with optional live captions and zero-CPU idle sleep.
 - **Right Alt Push-to-Talk & Global Shortcuts** — Hold **Right Alt** on Linux (or press **Alt+Space** toggle on Linux/Windows) from any application, plus `$XDG_RUNTIME_DIR/btype.sock` (`btype --toggle`) for Sway/Hyprland/GNOME custom keybinds.
 - **Local FTS5 Transcript History** — Instant Persian/Arabic-folded search, language filters, `.txt`/`.md`/`.json` export, and configurable retention.
 
@@ -110,9 +115,9 @@ You can switch between **Push-to-Talk** and **Toggle** or rebind keys anytime un
 
 ## Architecture
 
-- **`crates/voice-core`** — Lock-free `cpal` audio capture, 48 kHz RNNoise suppression, 60 Hz FFT telemetry, Silero VAD + `TinyASR` INT4 Zipformer streaming engine, live prefix stabilizer, and Persian ZWNJ / voice-command / custom-replacement post-processor.
-- **`apps/desktop/src-tauri`** — Tauri v2 native backend, automatic bilingual `fa.tzf.gz` / `en-fa.tzf.gz` model router, zero-clipboard `IBus` / `wtype` / `SendInput` sequential injector worker, global hotkeys + Right Alt evdev monitor, tray icon, and SQLite WAL + FTS5 history store.
-- **`apps/desktop/src`** — React 19 + TypeScript + Tailwind v4 Studio UI (100% self-hosted `Onest`, `Vazirmatn`, `JetBrains Mono`) and a lightweight standalone `overlay.html` (`< 30 KB` gz) powered by a two-pass WebGL2 metaball `LiquidRingEngine`.
+- **`crates/voice-core`** — Lock-free `cpal` audio capture, warm 48 kHz RNNoise suppression, 60 Hz FFT telemetry, Silero VAD + `TinyASR` INT4 Zipformer streaming engine with configurable decode profiles, frontier-anchored live prefix stabilizer, and single-pass `O(n)` Persian & English editorial typography / 30+ voice-command / custom-replacement engine.
+- **`apps/desktop/src-tauri`** — Tauri v2 native backend, automatic bilingual `fa.tzf.gz` / `en-fa.tzf.gz` model router, zero-clipboard session-pinned `IBus` / `wtype` / `SendInput` sequential injector worker, global hotkeys + Right Alt evdev monitor, native Launch-at-Login autostart, Writing Style & mode tray menu, and SQLite WAL + FTS5 history store.
+- **`apps/desktop/src`** — React 19 + TypeScript + Tailwind v4 Studio UI (100% self-hosted `Onest`, `Vazirmatn`, `JetBrains Mono`) with Live Formatting Sandbox, starter packs, and JSON config export/import, plus a React-free Vanilla TS `overlay.html` (`< 26 KB` gz) powered by a two-pass WebGL2 metaball `LiquidRingEngine`.
 
 ---
 

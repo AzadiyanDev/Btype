@@ -4,6 +4,24 @@
  */
 
 let sharedCtx: AudioContext | null = null;
+let suspendTimer: number | null = null;
+
+function clearSuspendTimer(): void {
+  if (suspendTimer !== null) {
+    window.clearTimeout(suspendTimer);
+    suspendTimer = null;
+  }
+}
+
+function scheduleSuspend(afterMs: number): void {
+  clearSuspendTimer();
+  suspendTimer = window.setTimeout(() => {
+    suspendTimer = null;
+    if (sharedCtx && sharedCtx.state === 'running') {
+      void sharedCtx.suspend().catch(() => {});
+    }
+  }, afterMs);
+}
 
 function getAudioContext(): AudioContext | null {
   if (typeof window === 'undefined') return null;
@@ -12,6 +30,7 @@ function getAudioContext(): AudioContext | null {
     (window as unknown as { webkitAudioContext?: typeof AudioContext })
       .webkitAudioContext;
   if (!Ctor) return null;
+  clearSuspendTimer();
   if (!sharedCtx) {
     sharedCtx = new Ctor();
   }
@@ -43,8 +62,15 @@ function playTone(
 
     osc.connect(gain);
     gain.connect(ctx.destination);
+    osc.onended = () => {
+      osc.disconnect();
+      gain.disconnect();
+    };
     osc.start(now);
     osc.stop(now + durationSec + 0.01);
+
+    // Auto-suspend AudioContext 300 ms after cue finishes so OS audio daemon stays idle
+    scheduleSuspend(Math.ceil(durationSec * 1000) + 300);
   } catch {
     // Ignore audio context errors in headless/restricted environments
   }

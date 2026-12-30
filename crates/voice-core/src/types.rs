@@ -40,6 +40,37 @@ pub enum DigitPolicy {
     AsciiDigits,
 }
 
+/// Editorial writing style preset controlling typography and punctuation policies.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WritingStyle {
+    #[default]
+    Standard,
+    Formal,
+    Casual,
+    Code,
+}
+
+/// User-selectable ASR decoding speed vs. accuracy profile.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DecodeProfile {
+    #[default]
+    Fastest,
+    Balanced,
+    HighestAccuracy,
+}
+
+impl DecodeProfile {
+    pub fn beam_width(self) -> usize {
+        match self {
+            Self::Fastest => 1,
+            Self::Balanced => 2,
+            Self::HighestAccuracy => 4,
+        }
+    }
+}
+
 /// Real-time 60 Hz audio telemetry snapshot driving the WebGL2 overlay and VU meters.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -144,9 +175,17 @@ pub struct CustomReplacement {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PostProcConfig {
+    pub writing_style: WritingStyle,
     pub zwnj_enabled: bool,
     pub zwnj_ast_after_he: bool,
+    pub persian_compounds_enabled: bool,
+    pub persian_punctuation_enabled: bool,
     pub digit_policy: DigitPolicy,
+    pub auto_capitalize_enabled: bool,
+    pub english_contractions_enabled: bool,
+    pub tech_vocabulary_enabled: bool,
+    pub auto_end_punctuation: bool,
+    pub remove_filler_words: bool,
     pub voice_commands_enabled: bool,
     pub custom_replacements: Vec<CustomReplacement>,
 }
@@ -154,9 +193,17 @@ pub struct PostProcConfig {
 impl Default for PostProcConfig {
     fn default() -> Self {
         Self {
+            writing_style: WritingStyle::Standard,
             zwnj_enabled: true,
             zwnj_ast_after_he: true,
+            persian_compounds_enabled: true,
+            persian_punctuation_enabled: true,
             digit_policy: DigitPolicy::PreserveModel,
+            auto_capitalize_enabled: true,
+            english_contractions_enabled: true,
+            tech_vocabulary_enabled: true,
+            auto_end_punctuation: false,
+            remove_filler_words: false,
             voice_commands_enabled: true,
             custom_replacements: Vec::new(),
         }

@@ -1,3 +1,4 @@
+pub mod autostart;
 pub mod commands;
 pub mod config;
 pub mod error;
@@ -10,7 +11,7 @@ pub mod tray;
 use crate::commands::{DictationSource, EngineStatusDto};
 use crate::config::{
     default_config_path, load_config_from, save_config_to, AppConfig, AppConfigPatch, CustomAnchor,
-    OverlayAnchor, OverlaySettings, OverlaySettingsPatch, SttSettingsPatch,
+    InjectionSettings, OverlayAnchor, OverlaySettings, OverlaySettingsPatch, SttSettingsPatch,
 };
 use crate::error::AppError;
 use crate::history::{HistoryStore, SaveHistoryItemInput};
@@ -22,7 +23,7 @@ use crate::tray::{build_system_tray, sync_tray_state, TrayHandles};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -60,6 +61,8 @@ struct ActiveSessionMeta {
     injection_mode: InjectionMode,
     detected_language: Option<String>,
     accumulated_text: String,
+    injected_any: bool,
+    last_injected_ends_whitespace: bool,
 }
 
 /// Shared runtime state owned by the Tauri desktop backend.
@@ -68,12 +71,18 @@ pub struct AppState {
     config_path: PathBuf,
     pipeline: CorePipeline,
     models: Mutex<ModelManager>,
+    active_model_id_cache: RwLock<String>,
     pub history: HistoryStore,
     injector: InjectorWorker,
     telemetry_subscribers: Mutex<HashMap<String, Channel<AudioTelemetry>>>,
     pipeline_state: RwLock<PipelineState>,
     active_session: Mutex<Option<ActiveSessionMeta>>,
     overlay_drag_unlocked: AtomicBool,
+    studio_focused: AtomicBool,
+    studio_visible: AtomicBool,
+    overlay_visible: AtomicBool,
+    overlay_geometry_dirty: AtomicBool,
+    overlay_hide_epoch: AtomicU64,
     quitting: AtomicBool,
     tray_handles: Mutex<Option<TrayHandles>>,
 }
@@ -109,8 +118,8 @@ impl AppState {
             model_search_dirs,
             ModelManager::default_cache_dir(),
         );
-        let startup_engine = models
-            .load_engine_for_language(&config.stt.language_mode, config.stt.threads as usize);
+        let startup_engine =
+            models.load_engine_for_language(&config.stt.language_mode, config.stt.threads as usize);
         config.stt.active_model_id = models.active_model_id().to_string();
 
         let pipeline = CorePipeline::new(startup_engine, config.audio.to_voice_core());
@@ -120,22 +129,30 @@ impl AppState {
             let _ = notice_app.emit(EVENT_INJECTION_NOTICE, notice);
         }));
 
+        let active_model_id_cache = RwLock::new(config.stt.active_model_id.clone());
+
         let state = Arc::new(Self {
             config: RwLock::new(config),
             config_path,
             pipeline,
             models: Mutex::new(models),
+            active_model_id_cache,
             history,
             injector,
             telemetry_subscribers: Mutex::new(HashMap::new()),
             pipeline_state: RwLock::new(PipelineState::Idle),
             active_session: Mutex::new(None),
             overlay_drag_unlocked: AtomicBool::new(false),
+            studio_focused: AtomicBool::new(false),
+            studio_visible: AtomicBool::new(true),
+            overlay_visible: AtomicBool::new(false),
+            overlay_geometry_dirty: AtomicBool::new(true),
+            overlay_hide_epoch: AtomicU64::new(0),
             quitting: AtomicBool::new(false),
             tray_handles: Mutex::new(None),
         });
 
-        spawn_telemetry_pump(Arc::clone(&state), app_handle.clone());
+        spawn_telemetry_pump(Arc::clone(&state));
         spawn_pipeline_event_pump(Arc::clone(&state), app_handle);
 
         Ok(state)
@@ -143,6 +160,14 @@ impl AppState {
 
     pub fn is_quitting(&self) -> bool {
         self.quitting.load(Ordering::Acquire)
+    }
+
+    fn is_window_visible(&self, label: &str) -> bool {
+        match label {
+            "studio" => self.studio_visible.load(Ordering::Acquire),
+            "overlay" => self.overlay_visible.load(Ordering::Acquire),
+            _ => false,
+        }
     }
 
     pub fn current_config(&self) -> AppConfig {
@@ -163,6 +188,9 @@ impl AppState {
     }
 
     pub fn register_telemetry_channel(&self, label: String, channel: Channel<AudioTelemetry>) {
+        if label == "studio" {
+            self.studio_visible.store(true, Ordering::Release);
+        }
         if let Ok(mut subs) = self.telemetry_subscribers.lock() {
             subs.insert(label, channel);
         }
@@ -179,19 +207,26 @@ impl AppState {
         app: &AppHandle,
         source: DictationSource,
     ) -> Result<(), AppError> {
-        let cur = self.current_pipeline_state();
-        if matches!(
-            cur,
-            PipelineState::Listening | PipelineState::Speaking | PipelineState::Processing
-        ) {
-            return Ok(());
+        // Optimistically claim `Listening` under a single write lock to prevent rapid double-starts.
+        {
+            let mut guard = self
+                .pipeline_state
+                .write()
+                .map_err(|_| AppError::Pipeline("pipeline state lock poisoned".into()))?;
+            if matches!(
+                *guard,
+                PipelineState::Listening | PipelineState::Speaking | PipelineState::Processing
+            ) {
+                return Ok(());
+            }
+            *guard = PipelineState::Listening;
         }
 
         let cfg = self.current_config();
         let active_model_id = self
-            .models
-            .lock()
-            .map(|m| m.active_model_id().to_string())
+            .active_model_id_cache
+            .read()
+            .map(|id| id.clone())
             .unwrap_or_else(|_| cfg.stt.active_model_id.clone());
 
         let session_id = Uuid::now_v7().to_string();
@@ -199,6 +234,7 @@ impl AppState {
             session_id,
             languages: cfg.stt.session_languages(),
             commit_granularity: if source == DictationSource::PushToTalk
+                && cfg.injection.commit_granularity == voice_core::CommitGranularity::Auto
                 && cfg.injection.mode != InjectionMode::ClipboardSafe
             {
                 voice_core::CommitGranularity::LivePrefixLock
@@ -206,7 +242,7 @@ impl AppState {
                 cfg.injection.resolved_commit_granularity()
             },
             postproc: cfg.stt.to_postproc_config(),
-            beam_width: 0,
+            beam_width: cfg.stt.decode_profile.beam_width(),
             low_cpu: false,
         };
 
@@ -218,15 +254,21 @@ impl AppState {
                 injection_mode: cfg.injection.mode,
                 detected_language: None,
                 accumulated_text: String::new(),
+                injected_any: false,
+                last_injected_ends_whitespace: false,
             });
         }
 
         self.pipeline.update_audio_config(cfg.audio.to_voice_core());
         self.injector.begin_dictation();
         if let Err(err) = self.pipeline.start_session(session_cfg) {
+            if let Ok(mut state_guard) = self.pipeline_state.write() {
+                *state_guard = PipelineState::Idle;
+            }
             if let Ok(mut session) = self.active_session.lock() {
                 *session = None;
             }
+            self.injector.cancel_dictation();
             return Err(err.into());
         }
 
@@ -250,7 +292,7 @@ impl AppState {
             }
         }
         self.pipeline.cancel_session();
-        self.injector.end_dictation();
+        self.injector.cancel_dictation();
         self.trigger_overlay_dismiss(app, false);
         Ok(())
     }
@@ -328,6 +370,9 @@ impl AppState {
             mgr.load_model(model_id, threads)?
         };
         self.pipeline.swap_engine(engine);
+        if let Ok(mut id_guard) = self.active_model_id_cache.write() {
+            *id_guard = info.id.clone();
+        }
         let _ = self.apply_config_patch(
             app,
             AppConfigPatch {
@@ -350,6 +395,9 @@ impl AppState {
             mgr.unload_model()
         };
         self.pipeline.swap_engine(engine);
+        if let Ok(mut id_guard) = self.active_model_id_cache.write() {
+            *id_guard = info.id.clone();
+        }
         let _ = self.apply_config_patch(
             app,
             AppConfigPatch {
@@ -377,18 +425,25 @@ impl AppState {
         patch: AppConfigPatch,
     ) -> Result<AppConfig, AppError> {
         let shortcuts_changed = patch.shortcuts.is_some();
-        let overlay_changed = patch.overlay.is_some();
         let audio_changed = patch.audio.is_some();
         let stt_changed = patch.stt.is_some();
         let history_changed = patch.history.is_some();
 
-        let updated = {
+        let (updated, overlay_geometry_changed) = {
             let mut guard = self
                 .config
                 .write()
                 .map_err(|_| AppError::Config("config lock poisoned".into()))?;
+            let prev_size = guard.overlay.size_preset;
+            let prev_anchor = guard.overlay.anchor;
+            let prev_custom = guard.overlay.custom_anchor.clone();
+            let prev_caption = guard.overlay.show_caption;
             guard.apply_patch(patch);
-            guard.clone()
+            let geom_changed = guard.overlay.size_preset != prev_size
+                || guard.overlay.anchor != prev_anchor
+                || guard.overlay.custom_anchor != prev_custom
+                || guard.overlay.show_caption != prev_caption;
+            (guard.clone(), geom_changed)
         };
 
         save_config_to(&self.config_path, &updated)?;
@@ -410,9 +465,16 @@ impl AppState {
         if shortcuts_changed {
             let _ = hotkeys::register_shortcuts(app, &updated.shortcuts);
         }
-        if overlay_changed {
-            if let Some(overlay) = app.get_webview_window("overlay") {
-                apply_overlay_geometry(&overlay, &updated.overlay);
+        if overlay_geometry_changed {
+            if self.overlay_visible.load(Ordering::Acquire) {
+                if let Some(overlay) = app.get_webview_window("overlay") {
+                    apply_overlay_geometry(&overlay, &updated.overlay);
+                    self.overlay_geometry_dirty.store(false, Ordering::Release);
+                } else {
+                    self.overlay_geometry_dirty.store(true, Ordering::Release);
+                }
+            } else {
+                self.overlay_geometry_dirty.store(true, Ordering::Release);
             }
         }
 
@@ -436,8 +498,15 @@ impl AppState {
             .update_postproc_config(defaults.stt.to_postproc_config());
         self.sync_engine_for_language(&defaults.stt.language_mode, defaults.stt.threads as usize);
         let _ = hotkeys::register_shortcuts(app, &defaults.shortcuts);
-        if let Some(overlay) = app.get_webview_window("overlay") {
-            apply_overlay_geometry(&overlay, &defaults.overlay);
+        if self.overlay_visible.load(Ordering::Acquire) {
+            if let Some(overlay) = app.get_webview_window("overlay") {
+                apply_overlay_geometry(&overlay, &defaults.overlay);
+                self.overlay_geometry_dirty.store(false, Ordering::Release);
+            } else {
+                self.overlay_geometry_dirty.store(true, Ordering::Release);
+            }
+        } else {
+            self.overlay_geometry_dirty.store(true, Ordering::Release);
         }
         self.sync_tray(app);
         let _ = app.emit(EVENT_CONFIG_UPDATED, &defaults);
@@ -466,6 +535,9 @@ impl AppState {
 
         if let Some((engine, model_id)) = swapped {
             self.pipeline.swap_engine(engine);
+            if let Ok(mut id_guard) = self.active_model_id_cache.write() {
+                *id_guard = model_id.clone();
+            }
             if let Ok(mut guard) = self.config.write() {
                 guard.stt.active_model_id = model_id;
             }
@@ -482,7 +554,7 @@ impl AppState {
 
         if unlocked {
             let cfg = self.current_config();
-            show_overlay(&overlay, &cfg.overlay, true);
+            self.show_overlay(&overlay, &cfg.overlay, true);
             let _ = app.emit(
                 EVENT_OVERLAY_LIFECYCLE,
                 OverlayLifecyclePayload { action: "appear" },
@@ -502,10 +574,13 @@ impl AppState {
                     },
                 );
             }
-            if overlay.is_visible().unwrap_or(false) {
+            if self.overlay_visible.load(Ordering::Acquire) {
                 let _ = overlay.set_ignore_cursor_events(true);
             }
-            if self.current_pipeline_state() == PipelineState::Idle {
+            if matches!(
+                self.current_pipeline_state(),
+                PipelineState::Idle | PipelineState::Error
+            ) {
                 // Emit `dismiss` so Overlay stops its 60 fps rAF & calls `hide_overlay_window()`,
                 // and Studio clears `overlayVisible` so Live Studio resumes cleanly.
                 self.trigger_overlay_dismiss(app, false);
@@ -519,17 +594,37 @@ impl AppState {
         if self.overlay_drag_unlocked.load(Ordering::Acquire) {
             return;
         }
-        if self.current_pipeline_state() == PipelineState::Idle {
+        if matches!(
+            self.current_pipeline_state(),
+            PipelineState::Idle | PipelineState::Error
+        ) {
             if let Some(overlay) = app.get_webview_window("overlay") {
-                let _ = overlay.hide();
+                if overlay.hide().is_ok() {
+                    self.overlay_visible.store(false, Ordering::Release);
+                }
+            } else {
+                self.overlay_visible.store(false, Ordering::Release);
             }
+        }
+    }
+
+    fn show_overlay(&self, overlay: &WebviewWindow, cfg: &OverlaySettings, drag_unlocked: bool) {
+        self.overlay_hide_epoch.fetch_add(1, Ordering::AcqRel);
+        if self.overlay_geometry_dirty.swap(false, Ordering::AcqRel) {
+            apply_overlay_geometry(overlay, cfg);
+        }
+        // GTK creates the native GDK window on first show. Tao's click-through
+        // handler needs that window, so queue it after show, never during setup.
+        if overlay.show().is_ok() {
+            self.overlay_visible.store(true, Ordering::Release);
+            let _ = overlay.set_ignore_cursor_events(!drag_unlocked);
         }
     }
 
     fn show_overlay_for_dictation(&self, app: &AppHandle, overlay_cfg: &OverlaySettings) {
         if let Some(overlay) = app.get_webview_window("overlay") {
             let unlocked = self.overlay_drag_unlocked.load(Ordering::Acquire);
-            show_overlay(&overlay, overlay_cfg, unlocked);
+            self.show_overlay(&overlay, overlay_cfg, unlocked);
         }
         let _ = app.emit(
             EVENT_OVERLAY_LIFECYCLE,
@@ -538,21 +633,39 @@ impl AppState {
     }
 
     fn trigger_overlay_dismiss(&self, app: &AppHandle, is_error: bool) {
-        let _ = app.emit(
-            EVENT_OVERLAY_LIFECYCLE,
-            OverlayLifecyclePayload { action: "dismiss" },
-        );
-        // Safety timeout in case frontend doesn't invoke `hide_overlay_window` after its dissolve
-        // (280 ms normal dissolve, or 240 ms error flash + 280 ms dissolve on error).
+        if !is_error {
+            let _ = app.emit(
+                EVENT_OVERLAY_LIFECYCLE,
+                OverlayLifecyclePayload { action: "dismiss" },
+            );
+        }
+        // Epoch-guarded safety timeout so rapid re-triggers never hide a newly shown overlay,
+        // and error flashes (240 ms + 280 ms dissolve) always clean up both Overlay & Studio.
+        let epoch = self.overlay_hide_epoch.fetch_add(1, Ordering::AcqRel) + 1;
         let delay_ms = if is_error { 680 } else { 420 };
         let app_clone = app.clone();
-        let _ = thread::Builder::new()
-            .name("vtot-overlay-hide".into())
-            .spawn(move || {
-                thread::sleep(Duration::from_millis(delay_ms));
-                let state = app_clone.state::<Arc<AppState>>();
-                state.hide_overlay_if_idle(&app_clone);
-            });
+        tauri::async_runtime::spawn_blocking(move || {
+            thread::sleep(Duration::from_millis(delay_ms));
+            let state = app_clone.state::<Arc<AppState>>();
+            if state.overlay_hide_epoch.load(Ordering::Acquire) != epoch {
+                return;
+            }
+            if is_error {
+                let _ = app_clone.emit(
+                    EVENT_OVERLAY_LIFECYCLE,
+                    OverlayLifecyclePayload { action: "dismiss" },
+                );
+            }
+            state.hide_overlay_if_idle(&app_clone);
+        });
+    }
+
+    pub(crate) fn invalidate_tray_snapshot(&self) {
+        if let Ok(guard) = self.tray_handles.lock() {
+            if let Some(handles) = guard.as_ref() {
+                handles.invalidate_snapshot();
+            }
+        }
     }
 
     fn sync_tray(&self, app: &AppHandle) {
@@ -567,7 +680,6 @@ impl AppState {
 
     pub fn initiate_shutdown(&self, app: &AppHandle) {
         self.quitting.store(true, Ordering::Release);
-        self.pipeline.cancel_session();
         self.pipeline.shutdown();
         self.injector.shutdown();
         self.history.flush();
@@ -577,38 +689,47 @@ impl AppState {
     }
 }
 
-/// Pumps 60 Hz `AudioTelemetry` from `voice-core` strictly to visible subscribed windows.
-/// When both Overlay and Studio are hidden, zero IPC serialization occurs.
-fn spawn_telemetry_pump(state: Arc<AppState>, app: AppHandle) {
+/// Pumps 60 Hz `AudioTelemetry` from `voice-core` strictly to visible subscribed windows
+/// using lock-free atomic visibility flags (zero GTK/Win32 main-thread queries at 60 Hz).
+fn spawn_telemetry_pump(state: Arc<AppState>) {
     let rx = state.pipeline.telemetry_receiver();
     let _ = thread::Builder::new()
         .name("vtot-telemetry-pump".into())
         .spawn(move || {
+            let mut targets: Vec<(String, Channel<AudioTelemetry>)> = Vec::with_capacity(4);
+            let mut dead_labels: Vec<String> = Vec::with_capacity(4);
+
             while let Ok(frame) = rx.recv() {
                 if state.is_quitting() {
                     break;
                 }
-                let Ok(mut subs) = state.telemetry_subscribers.lock() else {
-                    continue;
-                };
-                if subs.is_empty() {
-                    continue;
-                }
-                let mut dead_labels = Vec::new();
-                for (label, channel) in subs.iter() {
-                    let visible = app
-                        .get_webview_window(label)
-                        .and_then(|w| w.is_visible().ok())
-                        .unwrap_or(false);
-                    if !visible {
+                targets.clear();
+                if let Ok(subs) = state.telemetry_subscribers.lock() {
+                    if subs.is_empty() {
                         continue;
                     }
+                    for (label, channel) in subs.iter() {
+                        if state.is_window_visible(label) {
+                            targets.push((label.clone(), channel.clone()));
+                        }
+                    }
+                }
+                if targets.is_empty() {
+                    continue;
+                }
+
+                dead_labels.clear();
+                for (label, channel) in &targets {
                     if channel.send(frame).is_err() {
                         dead_labels.push(label.clone());
                     }
                 }
-                for label in dead_labels {
-                    subs.remove(&label);
+                if !dead_labels.is_empty() {
+                    if let Ok(mut subs) = state.telemetry_subscribers.lock() {
+                        for label in &dead_labels {
+                            subs.remove(label);
+                        }
+                    }
                 }
             }
         });
@@ -624,6 +745,8 @@ fn spawn_pipeline_event_pump(state: Arc<AppState>, app: AppHandle) {
             let mut last_partial_emit = Instant::now()
                 .checked_sub(PARTIAL_EMIT_MIN_INTERVAL)
                 .unwrap_or_else(Instant::now);
+            let mut last_utterance_id: u64 = 0;
+            let mut last_full_committed = String::new();
 
             while let Ok(ev) = rx.recv() {
                 if state.is_quitting() {
@@ -632,24 +755,71 @@ fn spawn_pipeline_event_pump(state: Arc<AppState>, app: AppHandle) {
 
                 match ev {
                     PipelineEvent::StateChanged(next_state) => {
-                        if matches!(next_state, PipelineState::Idle | PipelineState::Error) {
+                        if next_state == PipelineState::Idle {
+                            let finished = state
+                                .active_session
+                                .lock()
+                                .ok()
+                                .and_then(|mut guard| guard.take());
+                            // Append at most ONE trailing space at session end (never per delta,
+                            // which would create double spaces or break Persian ZWNJ suffixes).
+                            if let Some(meta) = finished.as_ref() {
+                                if !meta.cancelled
+                                    && meta.injected_any
+                                    && !meta.last_injected_ends_whitespace
+                                {
+                                    let injection_cfg = state
+                                        .config
+                                        .read()
+                                        .map(|c| c.injection.clone())
+                                        .unwrap_or_default();
+                                    if injection_cfg.append_trailing_space {
+                                        inject_external(&state, " ", &injection_cfg);
+                                    }
+                                }
+                            }
                             state.injector.end_dictation();
-                        }
-                        if next_state == PipelineState::Idle {
-                            finalize_session_to_history(&state);
-                        }
-                        if let Ok(mut guard) = state.pipeline_state.write() {
-                            *guard = next_state;
-                        }
-                        let _ = app.emit(EVENT_STATE_CHANGED, next_state);
-                        state.sync_tray(&app);
+                            if let Ok(mut guard) = state.pipeline_state.write() {
+                                *guard = next_state;
+                            }
+                            let _ = app.emit(EVENT_STATE_CHANGED, next_state);
+                            state.sync_tray(&app);
+                            last_utterance_id = 0;
+                            last_full_committed.clear();
 
-                        if next_state == PipelineState::Idle {
+                            let state_for_cleanup = Arc::clone(&state);
+                            tauri::async_runtime::spawn_blocking(move || {
+                                state_for_cleanup.pipeline.release_inactive_audio();
+                                if let Some(meta) = finished {
+                                    finalize_session_to_history(&state_for_cleanup, meta);
+                                }
+                            });
                             state.trigger_overlay_dismiss(&app, false);
                         } else if next_state == PipelineState::Error {
-                            // `EVENT_STATE_CHANGED(Error)` already triggers `OverlayApp`'s 240 ms
-                            // crimson warning flash followed by dissolve & `hide_overlay_window()`.
-                            // Avoid emitting a competing `dismiss` event immediately.
+                            state.injector.end_dictation();
+                            if let Ok(mut guard) = state.active_session.lock() {
+                                *guard = None;
+                            }
+                            if let Ok(mut guard) = state.pipeline_state.write() {
+                                *guard = next_state;
+                            }
+                            let _ = app.emit(EVENT_STATE_CHANGED, next_state);
+                            state.sync_tray(&app);
+                            last_utterance_id = 0;
+                            last_full_committed.clear();
+                            let state_for_cleanup = Arc::clone(&state);
+                            tauri::async_runtime::spawn_blocking(move || {
+                                state_for_cleanup.pipeline.release_inactive_audio();
+                            });
+                            // Allow Overlay's 240 ms error flash + dissolve to play, then force
+                            // dismiss + hide so neither Overlay nor Studio stays stuck open.
+                            state.trigger_overlay_dismiss(&app, true);
+                        } else {
+                            if let Ok(mut guard) = state.pipeline_state.write() {
+                                *guard = next_state;
+                            }
+                            let _ = app.emit(EVENT_STATE_CHANGED, next_state);
+                            state.sync_tray(&app);
                         }
                     }
                     PipelineEvent::Transcript(delta) => {
@@ -667,10 +837,25 @@ fn spawn_pipeline_event_pump(state: Arc<AppState>, app: AppHandle) {
                             }
                         }
 
+                        // Read injection settings & overlay caption flag once (no double AppConfig clone).
+                        let (injection_cfg, show_caption) = state
+                            .config
+                            .read()
+                            .map(|c| (c.injection.clone(), c.overlay.show_caption))
+                            .unwrap_or_else(|_| (InjectionSettings::default(), false));
+
                         // Append-only OS cursor injection on committed deltas ONLY (never on Replace!)
                         if stream_to_cursor && !delta.is_replace {
                             if let Some(text) = &delta.committed_delta {
-                                inject_external(&state, &app, text, state.current_config().injection.mode);
+                                if inject_external(&state, text, &injection_cfg) {
+                                    if let Ok(mut guard) = state.active_session.lock() {
+                                        if let Some(meta) = guard.as_mut() {
+                                            meta.injected_any = true;
+                                            meta.last_injected_ends_whitespace =
+                                                text.ends_with([' ', '\n', '\t']);
+                                        }
+                                    }
+                                }
                             }
                         }
 
@@ -684,13 +869,28 @@ fn spawn_pipeline_event_pump(state: Arc<AppState>, app: AppHandle) {
                             );
                         }
 
-                        // Emit Commit/Replace immediately; throttle pure Partial frames to <= 15 Hz
-                        let is_important =
-                            delta.committed_delta.is_some() || delta.is_replace;
+                        // Emit Commit/Replace/draft-clearing updates immediately; throttle pure
+                        // Partial frames to <= 15 Hz. Target Overlay only when `show_caption` is on.
+                        let is_important = delta.committed_delta.is_some()
+                            || delta.is_replace
+                            || delta.utterance_id != last_utterance_id
+                            || (delta.draft_open.is_empty() && delta.draft_tail.is_empty())
+                            || delta.full_committed != last_full_committed;
                         let now = Instant::now();
-                        if is_important || now.duration_since(last_partial_emit) >= PARTIAL_EMIT_MIN_INTERVAL {
+                        if is_important
+                            || now.duration_since(last_partial_emit) >= PARTIAL_EMIT_MIN_INTERVAL
+                        {
                             last_partial_emit = now;
-                            let _ = app.emit(EVENT_TRANSCRIPT_UPDATE, &delta);
+                            last_utterance_id = delta.utterance_id;
+                            if delta.full_committed != last_full_committed {
+                                last_full_committed.clone_from(&delta.full_committed);
+                            }
+                            if state.studio_visible.load(Ordering::Acquire) {
+                                let _ = app.emit_to("studio", EVENT_TRANSCRIPT_UPDATE, &delta);
+                            }
+                            if show_caption {
+                                let _ = app.emit_to("overlay", EVENT_TRANSCRIPT_UPDATE, &delta);
+                            }
                         }
                     }
                     PipelineEvent::Error(msg) => {
@@ -701,39 +901,23 @@ fn spawn_pipeline_event_pump(state: Arc<AppState>, app: AppHandle) {
         });
 }
 
-fn inject_external(state: &AppState, app: &AppHandle, text: &str, mode: InjectionMode) {
+fn inject_external(state: &AppState, text: &str, cfg: &InjectionSettings) -> bool {
     if text.is_empty()
-        || mode == InjectionMode::OverlayOnly
-        || app
-            .get_webview_window("studio")
-            .is_some_and(|studio| studio.is_focused().unwrap_or(true))
+        || cfg.mode == InjectionMode::OverlayOnly
+        || state.studio_focused.load(Ordering::Acquire)
     {
-        return;
+        return false;
     }
-    let cfg = state.current_config().injection;
-    let payload = if cfg.append_trailing_space && !text.ends_with([' ', '\n']) {
-        format!("{text} ")
-    } else {
-        text.to_owned()
-    };
     state.injector.enqueue(InjectionRequest {
-        text: payload,
-        mode,
+        text: text.to_owned(),
+        mode: cfg.mode,
         force_terminal_paste: cfg.force_terminal_paste,
         clipboard_restore_delay_ms: cfg.clipboard_restore_delay_ms,
     });
+    true
 }
 
-fn finalize_session_to_history(state: &AppState) {
-    let finished = state
-        .active_session
-        .lock()
-        .ok()
-        .and_then(|mut guard| guard.take());
-
-    let Some(meta) = finished else {
-        return;
-    };
+fn finalize_session_to_history(state: &AppState, meta: ActiveSessionMeta) {
     if meta.cancelled || meta.accumulated_text.trim().is_empty() {
         return;
     }
@@ -771,11 +955,6 @@ fn finalize_session_to_history(state: &AppState) {
         raw_text: meta.accumulated_text.clone(),
         formatted_text: meta.accumulated_text,
     });
-    if cfg.history.retention_days > 0 {
-        let _ = state
-            .history
-            .prune_older_than_days(cfg.history.retention_days);
-    }
 }
 
 fn detect_history_language(text: &str, hint: Option<&str>) -> String {
@@ -793,15 +972,6 @@ fn detect_history_language(text: &str, hint: Option<&str>) -> String {
         (true, false) => "fa".to_string(),
         (false, true) => "en".to_string(),
         (false, false) => hint.unwrap_or("fa").to_string(),
-    }
-}
-
-fn show_overlay(overlay: &WebviewWindow, cfg: &OverlaySettings, drag_unlocked: bool) {
-    apply_overlay_geometry(overlay, cfg);
-    // GTK creates the native GDK window on first show. Tao's click-through
-    // handler needs that window, so queue it after show, never during setup.
-    if overlay.show().is_ok() {
-        let _ = overlay.set_ignore_cursor_events(!drag_unlocked);
     }
 }
 
@@ -920,6 +1090,9 @@ pub fn open_or_focus_studio(app: &AppHandle) -> Result<(), AppError> {
         let _ = studio.unminimize();
         let _ = studio.show();
         let _ = studio.set_focus();
+        if let Some(state) = app.try_state::<Arc<AppState>>() {
+            state.studio_visible.store(true, Ordering::Release);
+        }
         return Ok(());
     }
 
@@ -933,6 +1106,9 @@ pub fn open_or_focus_studio(app: &AppHandle) -> Result<(), AppError> {
         .background_color(Color(17, 17, 19, 255))
         .build()?;
 
+    if let Some(state) = app.try_state::<Arc<AppState>>() {
+        state.studio_visible.store(true, Ordering::Release);
+    }
     let _ = studio.set_focus();
     Ok(())
 }
@@ -952,6 +1128,8 @@ pub fn run() {
                 let _ = state.stop_dictation(app);
             } else if argv.iter().any(|a| a == "--cancel") {
                 let _ = state.cancel_dictation(app);
+            } else if argv.iter().any(|a| a == "--background") {
+                // Keep running silently in the tray when autostart or a script re-invokes `--background`.
             } else {
                 let _ = open_or_focus_studio(app);
             }
@@ -966,14 +1144,25 @@ pub fn run() {
             if initial_cfg.ui.start_minimized_to_tray
                 || std::env::args().any(|arg| arg == "--background")
             {
+                state.studio_visible.store(false, Ordering::Release);
+                state.studio_focused.store(false, Ordering::Release);
                 if let Some(studio) = handle.get_webview_window("studio") {
                     studio.destroy()?;
                 }
+            } else if let Some(studio) = handle.get_webview_window("studio") {
+                state
+                    .studio_visible
+                    .store(studio.is_visible().unwrap_or(true), Ordering::Release);
+                state
+                    .studio_focused
+                    .store(studio.is_focused().unwrap_or(false), Ordering::Release);
             }
 
             // Configure geometry and transparency while keeping the overlay hidden.
             if let Some(overlay) = app.get_webview_window("overlay") {
                 apply_overlay_geometry(&overlay, &initial_cfg.overlay);
+                state.overlay_geometry_dirty.store(false, Ordering::Release);
+                state.overlay_visible.store(false, Ordering::Release);
             }
 
             // Build system tray icon & menu
@@ -994,27 +1183,48 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                let app = window.app_handle();
-                let state = app.state::<Arc<AppState>>();
-                if state.is_quitting() {
-                    return;
-                }
-                match window.label() {
-                    "studio" => {
-                        // Destroy Studio WebView on close-to-tray to honor `< 100 MB` RAM budget!
-                        api.prevent_close();
-                        state.unregister_telemetry_channel("studio");
-                        let _ = window.destroy();
+            let app = window.app_handle();
+            let state = app.state::<Arc<AppState>>();
+            match event {
+                WindowEvent::Focused(focused) => {
+                    if window.label() == "studio" {
+                        state.studio_focused.store(*focused, Ordering::Release);
+                        if *focused {
+                            state.studio_visible.store(true, Ordering::Release);
+                        }
                     }
-                    "overlay" => {
-                        // Keep overlay's telemetry channel registered (hidden windows already skip
-                        // sends via `is_visible()`) so re-showing overlay keeps 60 Hz reactivity.
-                        api.prevent_close();
-                        state.trigger_overlay_dismiss(app, false);
-                    }
-                    _ => {}
                 }
+                WindowEvent::Destroyed => {
+                    if window.label() == "studio" {
+                        state.studio_focused.store(false, Ordering::Release);
+                        state.studio_visible.store(false, Ordering::Release);
+                    } else if window.label() == "overlay" {
+                        state.overlay_visible.store(false, Ordering::Release);
+                    }
+                }
+                WindowEvent::CloseRequested { api, .. } => {
+                    if state.is_quitting() {
+                        return;
+                    }
+                    match window.label() {
+                        "studio" => {
+                            // Destroy Studio WebView on close-to-tray to honor `< 100 MB` RAM budget!
+                            api.prevent_close();
+                            state.studio_focused.store(false, Ordering::Release);
+                            state.studio_visible.store(false, Ordering::Release);
+                            state.unregister_telemetry_channel("studio");
+                            let _ = window.destroy();
+                        }
+                        "overlay" => {
+                            // Keep overlay's telemetry channel registered (hidden windows already skip
+                            // sends via atomic `overlay_visible`) so re-showing overlay keeps 60 Hz reactivity.
+                            api.prevent_close();
+                            state.trigger_overlay_dismiss(app, false);
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -1043,6 +1253,9 @@ pub fn run() {
             commands::hide_overlay_window,
             commands::clear_history,
             commands::reset_config,
+            commands::preview_postproc,
+            commands::get_autostart_enabled,
+            commands::set_autostart_enabled,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build Btype Tauri application");

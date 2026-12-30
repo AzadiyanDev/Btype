@@ -128,6 +128,7 @@ export class LiquidPhysics {
   public reducedMotion = false;
   private readonly radialTargets = new Float32Array(RING_COUNT);
   private activeDropletCount = 0;
+  private hasActiveBridges = false;
   private appearRipple = 0;
   private startScale = 1;
   private startAlpha = 1;
@@ -158,6 +159,7 @@ export class LiquidPhysics {
     this.age.fill(0);
     this.maxAge.fill(0);
     this.activeDropletCount = 0;
+    this.hasActiveBridges = false;
     this.voiceGate = 0;
     this.voiceLevel = 0;
     this.processingMix = 0;
@@ -241,6 +243,8 @@ export class LiquidPhysics {
       this.targetActiveState = 'processing';
       if (this.visualState === 'listening' || this.visualState === 'speaking') {
         this.visualState = 'processing';
+      } else if (autoLifecycle && this.visualState === 'hidden') {
+        this.triggerAppear();
       }
     } else if (state === 'listening') {
       this.targetActiveState = 'listening';
@@ -282,6 +286,10 @@ export class LiquidPhysics {
       return true;
     }
     return false;
+  }
+
+  public hasActiveInteraction(): boolean {
+    return this.pointerActive || this.activeDropletCount > 0;
   }
 
   /**
@@ -485,17 +493,196 @@ export class LiquidPhysics {
       this.flowTime += clampedDt * (0.74 + this.voiceLevel * 0.58 + this.processingMix * 0.42);
     }
 
-    // 3. Two physics substeps per frame
-    for (let s = 0; s < 2; s++) {
-      this.time += dtSub;
-      this.runSubstep(dtSub, rotSpeed, viscosity);
+    // 3. Fast-path during steady dictation (no pointer pull & zero active droplets):
+    //    1 analytical substep, zero spatial hash rebuild, zero 3x3 XSPH pairwise scan,
+    //    zero filament bridge scan. Full 2-substep viscoelastic solver runs whenever
+    //    interactive pointer pull or splash droplets are active.
+    if (!this.pointerActive && this.activeDropletCount === 0) {
+      if (this.hasActiveBridges) {
+        for (let b = BRIDGE_START; b < BRIDGE_START + BRIDGE_COUNT; b++) {
+          this.kind[b] = KIND_INACTIVE;
+        }
+        this.hasActiveBridges = false;
+      }
+      this.time += clampedDt;
+      this.runFastRingSubstep(clampedDt, rotSpeed, viscosity);
+      this.packRingInstanceBuffer();
+    } else {
+      for (let s = 0; s < 2; s++) {
+        this.time += dtSub;
+        this.runSubstep(dtSub, rotSpeed, viscosity);
+      }
+
+      // 4. Refresh pooled filament bridges for stretched ring spans & pointer pull tendril
+      this.updateFilamentBridges();
+
+      // 5. Pack active instances into flat Float32Array for Pass 1 instanced upload
+      this.packInstanceBuffer();
     }
+  }
 
-    // 4. Refresh pooled filament bridges for stretched ring spans & pointer pull tendril
-    this.updateFilamentBridges();
+  /**
+   * Steady-state ring solver used when no pointer pull or satellite droplets exist.
+   * Preserves identical 5-mode capillary waves, curl micro-ripples, volume-conserving
+   * bulges, excitation crests, and Pass 1 velocity packing at < 25% CPU cost.
+   */
+  private runFastRingSubstep(
+    dt: number,
+    rotSpeed: number,
+    viscosity: number,
+  ): void {
+    const t = this.flowTime;
+    const isDismissing = this.visualState === 'dismissing';
 
-    // 5. Pack active instances into flat Float32Array for Pass 1 instanced upload
-    this.packInstanceBuffer();
+    const breath =
+      (0.024 * Math.sin(2 * Math.PI * 0.36 * t) +
+        0.009 * Math.sin(2 * Math.PI * 0.61 * t + 1.15)) *
+      (1.0 - 0.55 * this.processingMix);
+    const baseRadius = R0 * this.scaleCurrent * (1 + breath);
+    const swell = 0.088 * this.voiceLevel + 0.040 * this.bandLow;
+    this.effectiveRadius = R0 * (1 + breath) + swell;
+    const curlAmp = 0.20 + this.voiceGate * (0.24 + 0.58 * this.bandMid);
+    const damping = Math.exp(-(isDismissing ? 4.8 : 2.35 + viscosity * 2.2) * dt);
+    const radScale = 0.35 + 0.65 * Math.min(1.05, this.scaleCurrent);
+    const ringWeight =
+      RING_WEIGHT * Math.min(1.0, this.scaleCurrent / Math.max(0.25, radScale));
+    const offsetDecay = Math.exp(-dt * 26);
+    const excLerp = Math.min(1, dt * 8.5);
+    const baseNodeRad = R_RING * radScale;
+
+    for (let i = 0; i < RING_COUNT; i++) {
+      const prevX = this.px[i] ?? 0;
+      const prevY = this.py[i] ?? 0;
+      const vx = this.vx[i] ?? 0;
+      const vy = this.vy[i] ?? 0;
+
+      const r = Math.hypot(prevX, prevY);
+      const invR = r > 1e-4 ? 1 / r : 0;
+      const rx = r > 1e-4 ? prevX * invR : Math.cos(this.restTheta[i] ?? 0);
+      const ry = r > 1e-4 ? prevY * invR : Math.sin(this.restTheta[i] ?? 0);
+      const cwTx = ry;
+      const cwTy = -rx;
+
+      const theta = (this.restTheta[i] ?? 0) - this.rotation;
+      const mode2 =
+        (0.022 + this.bandLow * 0.056) *
+        Math.sin(2 * theta + 1.65 * t + 0.40 * Math.sin(t * 0.63));
+      const mode3 =
+        (0.015 + this.bandMid * 0.050 + 0.022 * this.processingMix) *
+        Math.sin(3 * theta - 2.35 * t + 0.38 * Math.cos(t * 0.87));
+      const mode4 =
+        (0.007 + this.bandMid * 0.024) *
+        Math.sin(4 * theta + 3.15 * t - 0.30 * Math.sin(t * 1.12));
+      const mode5 =
+        (0.004 + this.bandHigh * 0.019) * Math.cos(5 * theta - 4.10 * t);
+      const mode6 = this.bandHigh * 0.010 * Math.sin(6 * theta + 5.20 * t);
+      const appearWave =
+        this.appearRipple * 0.042 * Math.sin(3 * theta + 4.2 * t);
+
+      const harmonic =
+        0.090 *
+        Math.tanh((mode2 + mode3 + mode4 + mode5 + mode6 + appearWave) / 0.090);
+      const rTarget = baseRadius + (swell + harmonic) * this.scaleCurrent;
+      const dr = r - rTarget;
+
+      const kRad = dr < 0 ? K_RADIAL_IN : K_RADIAL_OUT;
+      let fxi = -kRad * dr * rx;
+      let fyi = -kRad * dr * ry;
+
+      const vTan = vx * cwTx + vy * cwTy;
+      const fTan = (rotSpeed * rTarget - vTan) * 3.6;
+      fxi += fTan * cwTx;
+      fyi += fTan * cwTy;
+
+      this.evalSimplexCurl(prevX * 2.15 + t * 0.28, prevY * 2.15 - t * 0.22);
+      fxi += this.curlOutX * curlAmp;
+      fyi += this.curlOutY * curlAmp;
+
+      let nvx = (vx + fxi * dt) * damping;
+      let nvy = (vy + fyi * dt) * damping;
+      const speedSq = nvx * nvx + nvy * nvy;
+      if (speedSq > 9.0) {
+        const invS = 3.0 / Math.sqrt(speedSq);
+        nvx *= invS;
+        nvy *= invS;
+      }
+
+      const freeX = prevX + nvx * dt;
+      const freeY = prevY + nvy * dt;
+      const freeRadius = Math.hypot(freeX, freeY);
+      const offset = (freeRadius - rTarget) * offsetDecay;
+      const clampedR = rTarget + Math.max(-0.036, Math.min(0.036, offset));
+      let npx = clampedR * Math.cos(theta);
+      let npy = clampedR * Math.sin(theta);
+
+      const effVx = (npx - prevX) / dt;
+      const effVy = (npy - prevY) / dt;
+      nvx = nvx * 0.30 + effVx * 0.70;
+      nvy = nvy * 0.30 + effVy * 0.70;
+      const postSpeedSq = nvx * nvx + nvy * nvy;
+      if (postSpeedSq > 9.0) {
+        const invPost = 3.0 / Math.sqrt(postSpeedSq);
+        nvx *= invPost;
+        nvy *= invPost;
+      }
+
+      const rSq = npx * npx + npy * npy;
+      if (rSq > 0.85 * 0.85) {
+        const rr = Math.sqrt(rSq);
+        const nx = npx / rr;
+        const ny = npy / rr;
+        npx = nx * 0.85;
+        npy = ny * 0.85;
+        const vn = nvx * nx + nvy * ny;
+        if (vn > 0) {
+          nvx -= 1.35 * vn * nx;
+          nvy -= 1.35 * vn * ny;
+        }
+      }
+
+      const bulge2 =
+        (0.11 + 0.085 * this.bandLow) *
+        Math.cos(2 * theta - t * 1.35 + 0.35 * Math.sin(t * 0.57));
+      const bulge3 =
+        (0.065 + 0.065 * this.bandMid) *
+        Math.sin(3 * theta + t * 2.05 + 0.28 * Math.cos(t * 0.83));
+      const bulge5 = 0.036 * this.bandHigh * Math.cos(5 * theta - t * 3.85);
+      const pCos = 0.5 + 0.5 * Math.cos(theta + t * 2.65);
+      const procCrest = this.processingMix * 0.18 * (pCos * pCos * pCos);
+      const thickMult = Math.max(
+        0.76,
+        Math.min(
+          1.32,
+          1.0 +
+            0.14 * this.voiceLevel +
+            0.05 * this.bandLow +
+            bulge2 +
+            bulge3 +
+            bulge5 +
+            procCrest,
+        ),
+      );
+      this.radius[i] = baseNodeRad * thickMult;
+
+      const crestA =
+        0.5 + 0.5 * Math.cos(2 * theta - t * 1.85 + 0.40 * Math.sin(t * 0.70));
+      const crestB = 0.5 + 0.5 * Math.sin(3 * theta + t * 2.70);
+      const procComet = pCos * pCos * pCos * pCos;
+      const idleGlow = 0.14 * crestA;
+      const speechGlow =
+        (this.voiceLevel * 0.52 + this.bandMid * 0.34 + this.bandHigh * 0.42) *
+        (0.35 + 0.65 * (0.62 * crestA + 0.38 * crestB));
+      const procGlow = this.processingMix * (0.16 + 0.80 * procComet);
+      const waveExc = Math.min(1.0, idleGlow + speechGlow + procGlow);
+      const curExc = this.excitation[i] ?? 0;
+      this.excitation[i] = curExc + (waveExc - curExc) * excLerp;
+
+      this.weight[i] = ringWeight;
+      this.px[i] = npx;
+      this.py[i] = npy;
+      this.vx[i] = nvx;
+      this.vy[i] = nvy;
+    }
   }
 
   private runSubstep(
@@ -938,6 +1125,8 @@ export class LiquidPhysics {
         }
       }
     }
+
+    this.hasActiveBridges = nextBridge > BRIDGE_START;
   }
 
   private spawnDropletAtRingNode(ringIndex: number, impulse: number): void {
@@ -977,6 +1166,22 @@ export class LiquidPhysics {
     this.age[slot] = 0;
     this.maxAge[slot] = 1.25 + this.nextRand() * 0.75;
     this.activeDropletCount += 1;
+  }
+
+  private packRingInstanceBuffer(): void {
+    const out = this.instanceData;
+    const flashAdd = this.errorFlashLevel * 0.65;
+    for (let i = 0; i < RING_COUNT; i++) {
+      const base = i * INSTANCE_STRIDE;
+      out[base] = this.px[i] ?? 0;
+      out[base + 1] = this.py[i] ?? 0;
+      out[base + 2] = this.radius[i] ?? R_RING;
+      out[base + 3] = this.weight[i] ?? 1.0;
+      out[base + 4] = this.vx[i] ?? 0;
+      out[base + 5] = this.vy[i] ?? 0;
+      out[base + 6] = Math.min(1, (this.excitation[i] ?? 0) + flashAdd);
+    }
+    this.activeInstanceCount = RING_COUNT;
   }
 
   private packInstanceBuffer(): void {

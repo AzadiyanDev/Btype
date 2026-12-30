@@ -1,12 +1,12 @@
 # Specification: Real-Time Audio Capture, DSP, VAD & 60 Hz Telemetry Pipeline
 
-## 1. Overview
+## Purpose
 
 This specification defines the lock-free, low-latency audio ingestion and signal-processing stages inside `crates/voice-core` (Threads 1 and 2 of the 4-thread real-time pipeline), ensuring zero heap allocations on the OS audio callback, clean 48 kHz neural noise suppression, anti-aliased 16 kHz resampling, zero-clipping 300 ms pre-roll, hybrid VAD gating, and deterministic 60 Hz audio telemetry.
 
 ---
 
-## 2. Requirements
+## Requirements
 
 ### Requirement: Lock-Free Real-Time Audio Capture (Thread 1)
 The capture thread (`cpal` callback when `cpal-capture` is enabled) SHALL ingest raw microphone frames in any OS sample format (`F32`, `I16`, `U16`, `I32`) and channel count, normalize to mono `f32 ∈ [-1.0, 1.0]`, and push samples into a lock-free SPSC ring buffer (`ringbuf::HeapRb<f32>`).
@@ -100,3 +100,19 @@ The DSP thread SHALL compute normalized RMS amplitude and 3-band spectral energy
 - **GIVEN** synthetic `-12 dBFS` sine waves injected into Thread 2 at `150 Hz`, `1000 Hz`, and `4500 Hz` respectively
 - **WHEN** 60 Hz telemetry frames are collected after EMA settling (`>= 100 ms`)
 - **THEN** the `150 Hz` tone SHALL dominate `low` (`> 0.6` while `mid, high < 0.1`), `1000 Hz` SHALL dominate `mid`, and `4500 Hz` SHALL dominate `high`.
+
+### Requirement: Zero-Clip Session Stop & Low-Latency Pipeline Wakeups
+`CorePipeline` SHALL drain Ring Buffer #1 and flush `DspChain` on `stop_session()` before invoking `SttSession::finish()`, wake Thread 3 via atomic park/unpark on `640`-sample (`40 ms`) frames, reuse warm DSP/telemetry state across sessions, cache `AudioConfig` via version counter with zero per-frame clones, and deliver all critical `StateChanged`, `Error`, and committed `Transcript` events without silent channel drops.
+
+#### Scenario: Zero-Clip Session Stop Drains Buffered Tail Audio
+- **GIVEN** the user speaks up to the instant Push-to-Talk is released
+- **WHEN** `CorePipeline::stop_session()` executes
+- **THEN** capture SHALL halt first, Thread 2 SHALL drain remaining Ring Buffer #1 samples and flush `DspChain` into Ring Buffer #2, and only afterward SHALL Thread 3 invoke `SttSession::finish()`.
+
+### Requirement: Glitch-Free VAD State Emissions & Built-In VAD Passthrough
+Thread 2 SHALL emit `StateChanged(Speaking / Listening)` strictly when `TelemetryExtractor` produced at least one new 60 Hz frame (`frames_emitted > 0`) and SHALL stream 16 kHz audio directly to Thread 3 without `FastVadGate` withholding whenever `capabilities().built_in_vad == true`.
+
+#### Scenario: Speaking Under 48 kHz RNNoise Emits Zero Spurious State Toggles
+- **GIVEN** continuous voiced speech at 48 kHz with RNNoise active (`160` samples/tick vs `267` samples/telemetry hop)
+- **WHEN** intermediate DSP ticks emit zero new telemetry frames
+- **THEN** Thread 2 SHALL NOT emit spurious `StateChanged(Listening)` toggles between telemetry hops.

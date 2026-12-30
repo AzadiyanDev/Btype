@@ -79,8 +79,8 @@ export class TelemetryStore {
   public ingest(frame: AudioTelemetry): void {
     const now = performance.now();
     const dtMs =
-      this.lastIngestPerfMs > 0
-        ? Math.min(100, Math.max(1, now - this.lastIngestPerfMs))
+      this.lastSmoothPerfMs > 0
+        ? Math.min(100, Math.max(1, now - this.lastSmoothPerfMs))
         : 16.667;
     this.lastIngestPerfMs = now;
     this.lastSmoothPerfMs = now;
@@ -96,6 +96,7 @@ export class TelemetryStore {
     this.latest.state = frame.state;
     this.latest.latencyMs = frame.latencyMs;
 
+    // Single-pass asymmetric smoothing on ingest (shared by imperative VU bars & WebGL)
     this.applySmoothingStep(
       dtMs,
       this.latest.rms,
@@ -114,17 +115,22 @@ export class TelemetryStore {
   }
 
   /**
-   * Advances asymmetric release/attack envelope cleanly at render cadence (e.g., 60–144 Hz).
-   * Decays gracefully to zero when telemetry stream stops or goes stale.
+   * Returns single-pass smoothed audio envelope for WebGL rendering.
+   * Skips redundant smoothing during steady 60 Hz ingestion (`<= 20 ms`), and
+   * decays smoothly to zero when the telemetry stream pauses or goes stale.
    */
   public sample(dtSeconds: number): SmoothedTelemetry {
     const now = performance.now();
-    const dtMs = Math.min(100, Math.max(1, dtSeconds * 1000));
-    const elapsedSinceSmooth = now - this.lastSmoothPerfMs;
+    const elapsedSinceIngest =
+      this.lastIngestPerfMs > 0 ? now - this.lastIngestPerfMs : Infinity;
     const isStale =
-      this.lastIngestPerfMs === 0 || now - this.lastIngestPerfMs > STALE_TIMEOUT_MS;
+      this.lastIngestPerfMs === 0 || elapsedSinceIngest > STALE_TIMEOUT_MS;
 
-    if (elapsedSinceSmooth >= 2) {
+    if (isStale || elapsedSinceIngest > 20) {
+      const dtMs =
+        this.lastSmoothPerfMs > 0
+          ? Math.min(100, Math.max(1, now - this.lastSmoothPerfMs))
+          : Math.min(100, Math.max(1, dtSeconds * 1000));
       this.lastSmoothPerfMs = now;
       const targetRms = isStale ? 0 : this.latest.rms;
       const targetLow = isStale ? 0 : this.latest.low;
@@ -151,6 +157,10 @@ export class TelemetryStore {
       this.latest.high = 0;
       this.latest.vadActive = false;
       this.latest.clipped = false;
+      this.smoothed.rms = 0;
+      this.smoothed.low = 0;
+      this.smoothed.mid = 0;
+      this.smoothed.high = 0;
       this.smoothed.vadActive = false;
       this.smoothed.clipped = false;
     }

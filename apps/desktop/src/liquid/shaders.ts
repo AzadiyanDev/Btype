@@ -160,109 +160,135 @@ void main() {
 
   vec2 p = uvC / max(uOrbit.x, 0.15);
   float r = length(p);
+  float rRing = uOrbit.w;
+
+  // Screen-space AA width for analytic silk ribbons (computed before any discard for uniform 2x2 quads)
+  float pxW = max(fwidth(r), 0.0055);
+
+  bool nearRing = abs(r - rRing) < 0.34;
+  // Immediate early-out for empty center aperture and outer background pixels
+  if (edgeAlpha < 0.001 && !nearRing && phi < 0.006) discard;
+  if (edgeAlpha < 0.001 && edgeSafe < 0.001) discard;
+
   float angle = r > 1e-5 ? atan(p.y, p.x) : 0.0;
   float phase = angle + uOrbit.y;
   float ft = uOrbit.z;
-  float rRing = uOrbit.w;
   float low = uAudioBands.x;
   float mid = uAudioBands.y;
   float high = uAudioBands.z;
   float proc = uAudioBands.w;
 
-  // Screen-space AA width for analytic silk ribbons
-  float pxW = max(fwidth(r), 0.0055);
-
   // Twin counter-weaving translucent liquid silk ribbons locked to the ring's exact world-frame
-  // breathing radius & mode-2/3 deformations (angle matches physics.ts theta 1:1).
+  // breathing radius & mode-2/3 deformations (computed only near the ring when veil is visible).
   float veilFade = smoothstep(0.58, 0.96, uOrbit.x) * edgeSafe * uVeilMix;
-  float baseFollow =
-    (0.022 + low * 0.052) * sin(2.0 * angle + 1.65 * ft + 0.40 * sin(ft * 0.63)) +
-    (0.015 + mid * 0.046 + 0.022 * proc) * sin(3.0 * angle - 2.35 * ft + 0.38 * cos(ft * 0.87));
+  float alphaA = 0.0;
+  float coreA = 0.0;
+  float skirtA = 0.0;
+  float frontA = 0.0;
+  float ribbonOutA = 0.0;
+  vec3 ribbonColA = vec3(0.0);
 
-  // Primary translucent ruby-silk ribbon (intimately woven along the liquid surface tension)
-  float ampA = 0.036 + 0.044 * uAudioEnergy + 0.022 * mid + 0.018 * proc;
-  float wavePhaseA = 2.0 * phase - 1.75 * ft + 0.42 * sin(ft * 0.53);
-  float rSilkA = rRing + baseFollow * 0.72 + ampA * sin(wavePhaseA)
-               + (0.010 + 0.015 * high) * sin(4.0 * phase + 2.9 * ft);
-  float zSilkA = cos(wavePhaseA); // > 0 passes in front of core, < 0 passes behind
-  float widthA = (0.015 + 0.011 * uAudioEnergy + 0.006 * proc) * (0.66 + 0.34 * abs(sin(wavePhaseA)));
-  float distA = abs(r - rSilkA);
-  float alphaA = (1.0 - smoothstep(widthA * 0.85 - pxW, widthA * 1.15 + pxW * 1.6, distA)) * veilFade;
-  float coreA = exp(-distA * distA / max(widthA * widthA * 0.36, 1e-5)) * veilFade;
-  float skirtA = exp(-distA * distA / max(widthA * widthA * 2.4, 1e-5)) * veilFade;
+  float alphaB = 0.0;
+  float coreB = 0.0;
+  float skirtB = 0.0;
+  float frontB = 0.0;
+  float ribbonOutB = 0.0;
+  vec3 ribbonColB = vec3(0.0);
 
-  // Secondary delicate crimson-glass counter-ribbon (soft liquid veil, never wire-thin)
-  float ampB = 0.027 + 0.034 * uAudioEnergy + 0.020 * high + 0.024 * proc;
-  float wavePhaseB = 3.0 * phase + 2.15 * ft - 0.35 * cos(ft * 0.71);
-  float rSilkB = rRing + baseFollow * 0.58 + ampB * sin(wavePhaseB);
-  float zSilkB = cos(wavePhaseB);
-  float widthB = (0.012 + 0.0085 * uAudioEnergy + 0.0065 * proc) * (0.64 + 0.36 * abs(sin(wavePhaseB)));
-  float distB = abs(r - rSilkB);
-  float alphaB = (1.0 - smoothstep(widthB * 0.85 - pxW, widthB * 1.15 + pxW * 1.6, distB)) * veilFade;
-  float coreB = exp(-distB * distB / max(widthB * widthB * 0.34, 1e-5)) * veilFade;
-  float skirtB = exp(-distB * distB / max(widthB * widthB * 2.3, 1e-5)) * veilFade;
+  if (veilFade > 0.001 && nearRing) {
+    float baseFollow =
+      (0.022 + low * 0.052) * sin(2.0 * angle + 1.65 * ft + 0.40 * sin(ft * 0.63)) +
+      (0.015 + mid * 0.046 + 0.022 * proc) * sin(3.0 * angle - 2.35 * ft + 0.38 * cos(ft * 0.87));
 
-  float frontA = smoothstep(-0.22, 0.30, zSilkA);
-  float frontB = smoothstep(-0.22, 0.30, zSilkB);
+    // Primary translucent ruby-silk ribbon (intimately woven along the liquid surface tension)
+    float ampA = 0.036 + 0.044 * uAudioEnergy + 0.022 * mid + 0.018 * proc;
+    float wavePhaseA = 2.0 * phase - 1.75 * ft + 0.42 * sin(ft * 0.53);
+    float rSilkA = rRing + baseFollow * 0.72 + ampA * sin(wavePhaseA)
+                 + (0.010 + 0.015 * high) * sin(4.0 * phase + 2.9 * ft);
+    float zSilkA = cos(wavePhaseA); // > 0 passes in front of core, < 0 passes behind
+    float widthA = (0.015 + 0.011 * uAudioEnergy + 0.006 * proc) * (0.66 + 0.34 * abs(sin(wavePhaseA)));
+    float distA = abs(r - rSilkA);
+    alphaA = (1.0 - smoothstep(widthA * 0.85 - pxW, widthA * 1.15 + pxW * 1.6, distA)) * veilFade;
+    coreA = exp(-distA * distA / max(widthA * widthA * 0.36, 1e-5)) * veilFade;
+    skirtA = exp(-distA * distA / max(widthA * widthA * 2.4, 1e-5)) * veilFade;
 
-  // Taper brightness along ribbons so crests gleam like liquid glass while staying deep blood-ruby
-  float gleamA = 0.36 + 0.64 * pow(max(0.0, 0.5 + 0.5 * cos(phase - 0.35 + ft * 0.8)), 3.0) + 0.32 * proc;
-  float gleamB = 0.34 + 0.66 * pow(max(0.0, 0.5 + 0.5 * cos(phase + 2.25 - ft * 1.1)), 3.5)
-               + 0.62 * proc * pow(max(0.0, 0.5 + 0.5 * cos(angle + ft * 2.65)), 4.0);
+    // Secondary delicate crimson-glass counter-ribbon (soft liquid veil, never wire-thin)
+    float ampB = 0.027 + 0.034 * uAudioEnergy + 0.020 * high + 0.024 * proc;
+    float wavePhaseB = 3.0 * phase + 2.15 * ft - 0.35 * cos(ft * 0.71);
+    float rSilkB = rRing + baseFollow * 0.58 + ampB * sin(wavePhaseB);
+    float zSilkB = cos(wavePhaseB);
+    float widthB = (0.012 + 0.0085 * uAudioEnergy + 0.0065 * proc) * (0.64 + 0.36 * abs(sin(wavePhaseB)));
+    float distB = abs(r - rSilkB);
+    alphaB = (1.0 - smoothstep(widthB * 0.85 - pxW, widthB * 1.15 + pxW * 1.6, distB)) * veilFade;
+    coreB = exp(-distB * distB / max(widthB * widthB * 0.34, 1e-5)) * veilFade;
+    skirtB = exp(-distB * distB / max(widthB * widthB * 2.3, 1e-5)) * veilFade;
 
-  vec3 ribbonColA = mix(uColorDeep, uColorMid, 0.48 + 0.32 * skirtA);
-  ribbonColA = mix(ribbonColA, uColorBright, 0.45 + 0.35 * alphaA);
-  ribbonColA = mix(ribbonColA, uColorCore, coreA * 0.62);
-  ribbonColA += uColorSpec * (coreA * (0.18 + 0.44 * gleamA * gleamA + 0.22 * high));
-  ribbonColA = clamp(ribbonColA / (1.0 + 0.30 * max(ribbonColA, vec3(0.0))), 0.0, 1.0);
+    frontA = smoothstep(-0.22, 0.30, zSilkA);
+    frontB = smoothstep(-0.22, 0.30, zSilkB);
 
-  vec3 ribbonColB = mix(uColorMid, uColorBright, 0.52 + 0.28 * alphaB);
-  ribbonColB = mix(ribbonColB, uColorCore, coreB * 0.58);
-  ribbonColB += uColorSpec * (coreB * (0.20 + 0.48 * gleamB * gleamB));
-  ribbonColB = clamp(ribbonColB / (1.0 + 0.30 * max(ribbonColB, vec3(0.0))), 0.0, 1.0);
+    // Taper brightness along ribbons so crests gleam like liquid glass while staying deep blood-ruby
+    float gleamA = 0.36 + 0.64 * pow(max(0.0, 0.5 + 0.5 * cos(phase - 0.35 + ft * 0.8)), 3.0) + 0.32 * proc;
+    float gleamB = 0.34 + 0.66 * pow(max(0.0, 0.5 + 0.5 * cos(phase + 2.25 - ft * 1.1)), 3.5)
+                 + 0.62 * proc * pow(max(0.0, 0.5 + 0.5 * cos(angle + ft * 2.65)), 4.0);
 
-  // Ribbon contribution outside or behind the solid core (strictly valid premultiplied alpha)
-  float ribbonOutA = clamp(
-    (alphaA * 0.42 + skirtA * 0.16 + coreA * 0.28) * (0.48 + 0.34 * uAudioEnergy + 0.22 * proc),
-    0.0,
-    1.0
-  );
-  float ribbonOutB = clamp(
-    (alphaB * 0.34 + skirtB * 0.13 + coreB * 0.26) * (0.38 + 0.36 * uAudioEnergy + 0.34 * proc),
-    0.0,
-    1.0
-  );
+    ribbonColA = mix(uColorDeep, uColorMid, 0.48 + 0.32 * skirtA);
+    ribbonColA = mix(ribbonColA, uColorBright, 0.45 + 0.35 * alphaA);
+    ribbonColA = mix(ribbonColA, uColorCore, coreA * 0.62);
+    ribbonColA += uColorSpec * (coreA * (0.18 + 0.44 * gleamA * gleamA + 0.22 * high));
+    ribbonColA = clamp(ribbonColA / (1.0 + 0.30 * max(ribbonColA, vec3(0.0))), 0.0, 1.0);
 
-  if (edgeAlpha < 0.001 && edgeSafe < 0.001) discard;
+    ribbonColB = mix(uColorMid, uColorBright, 0.52 + 0.28 * alphaB);
+    ribbonColB = mix(ribbonColB, uColorCore, coreB * 0.58);
+    ribbonColB += uColorSpec * (coreB * (0.20 + 0.48 * gleamB * gleamB));
+    ribbonColB = clamp(ribbonColB / (1.0 + 0.30 * max(ribbonColB, vec3(0.0))), 0.0, 1.0);
+
+    // Ribbon contribution outside or behind the solid core (strictly valid premultiplied alpha)
+    ribbonOutA = clamp(
+      (alphaA * 0.42 + skirtA * 0.16 + coreA * 0.28) * (0.48 + 0.34 * uAudioEnergy + 0.22 * proc),
+      0.0,
+      1.0
+    );
+    ribbonOutB = clamp(
+      (alphaB * 0.34 + skirtB * 0.13 + coreB * 0.26) * (0.38 + 0.36 * uAudioEnergy + 0.34 * proc),
+      0.0,
+      1.0
+    );
+  }
 
   // Layer 1: Field-hugging dilated ruby aura + behind-core silk ribbons
   vec4 under = vec4(0.0);
   if (edgeAlpha < 0.999) {
-    vec2 off = vec2(0.025);
-    float phiDilated = 0.25 * (
-      samplePhi(vUv + vec2( off.x,  off.y)) +
-      samplePhi(vUv + vec2(-off.x,  off.y)) +
-      samplePhi(vUv + vec2( off.x, -off.y)) +
-      samplePhi(vUv + vec2(-off.x, -off.y))
-    );
-    float tightGlow = pow(smoothstep(0.015, uIsoThreshold, phi), 2.3);
-    float wideGlow = pow(smoothstep(0.025, uIsoThreshold * 1.18, phiDilated), 1.95);
-    float innerClear = mix(0.36, 1.0, smoothstep(0.26, 0.52, r));
-    float aura = clamp(
-      (tightGlow * 0.23 + wideGlow * 0.12)
-        * (0.74 + 0.46 * uAudioEnergy + 0.22 * low)
-        * innerClear * edgeSafe,
-      0.0,
-      1.0
-    );
-    vec3 auraCol = clamp(mix(uColorMid, uColorBright, 0.58 + 0.30 * uAudioEnergy), 0.0, 1.0);
+    if (phi > 0.005 || nearRing) {
+      vec2 off = vec2(0.025);
+      float phiDilated = 0.25 * (
+        samplePhi(vUv + vec2( off.x,  off.y)) +
+        samplePhi(vUv + vec2(-off.x,  off.y)) +
+        samplePhi(vUv + vec2( off.x, -off.y)) +
+        samplePhi(vUv + vec2(-off.x, -off.y))
+      );
+      float tightGlow = pow(smoothstep(0.015, uIsoThreshold, phi), 2.3);
+      float wideGlow = pow(smoothstep(0.025, uIsoThreshold * 1.18, phiDilated), 1.95);
+      float innerClear = mix(0.36, 1.0, smoothstep(0.26, 0.52, r));
+      float aura = clamp(
+        (tightGlow * 0.23 + wideGlow * 0.12)
+          * (0.74 + 0.46 * uAudioEnergy + 0.22 * low)
+          * innerClear * edgeSafe,
+        0.0,
+        1.0
+      );
+      vec3 auraCol = clamp(mix(uColorMid, uColorBright, 0.58 + 0.30 * uAudioEnergy), 0.0, 1.0);
+      under = vec4(auraCol * aura, aura);
+    }
 
     // Composite aura + visible silk ribbons in premultiplied alpha space
-    under = vec4(auraCol * aura, aura);
-    vec4 rA = vec4(ribbonColA * ribbonOutA, ribbonOutA);
-    vec4 rB = vec4(ribbonColB * ribbonOutB, ribbonOutB);
-    under = rA + under * (1.0 - rA.a);
-    under = rB + under * (1.0 - rB.a);
+    if (ribbonOutA > 0.0005) {
+      vec4 rA = vec4(ribbonColA * ribbonOutA, ribbonOutA);
+      under = rA + under * (1.0 - rA.a);
+    }
+    if (ribbonOutB > 0.0005) {
+      vec4 rB = vec4(ribbonColB * ribbonOutB, ribbonOutB);
+      under = rB + under * (1.0 - rB.a);
+    }
 
     if (edgeAlpha < 0.001) {
       if (under.a < 0.0015) discard;

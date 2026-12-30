@@ -4,6 +4,7 @@ use crate::error::AppError;
 use crate::injector::{detect_display_server, resolve_settle_delay_ms, DisplayServer};
 use crate::AppState;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
@@ -11,6 +12,14 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use voice_core::DictationMode;
 
 const SHORTCUT_DEBOUNCE: Duration = Duration::from_millis(30);
+
+static PTT_MODIFIER_HELD: AtomicBool = AtomicBool::new(false);
+
+/// Returns `true` while a Push-to-Talk key (e.g. Right Alt or a global PTT combo) is physically
+/// held down, allowing OS injectors to avoid emitting corrupted modified paste chords.
+pub fn is_ptt_modifier_held() -> bool {
+    PTT_MODIFIER_HELD.load(Ordering::Acquire)
+}
 
 /// Returns `$XDG_RUNTIME_DIR/btype.sock` (or `/tmp/btype-$UID.sock` fallback) on Unix.
 pub fn control_socket_path() -> PathBuf {
@@ -169,13 +178,14 @@ mod right_alt {
     use super::*;
     use std::fs::File;
     use std::os::fd::AsRawFd;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use voice_core::PipelineState;
 
     const KEY_RIGHTALT: usize = 100;
     type KeyBits = [u8; 16];
-    const HOLD: Duration = Duration::from_millis(70);
+    const HOLD: Duration = Duration::from_millis(55);
     const POLL: Duration = Duration::from_millis(16);
+    const POLL_ACTIVE: Duration = Duration::from_millis(8);
+    const LOCK_CHECK_INTERVAL: Duration = Duration::from_millis(2500);
 
     // Query a state bitmap, never read or forward keyboard events. Only inspect
     // KEY_RIGHTALT; left Alt and auto-repeat cannot start additional sessions.
@@ -226,20 +236,28 @@ mod right_alt {
         }
     }
 
-    fn unlocked() -> bool {
+    fn query_session_unlocked() -> bool {
         // evdev is seat-wide; do not activate behind a locked or inactive logind session.
         if !std::path::Path::new("/run/systemd/seats").exists() {
             return true;
         }
-        std::process::Command::new("loginctl")
+        let Ok(out) = std::process::Command::new("loginctl")
             .args(["show-session", "auto", "-p", "Active", "-p", "LockedHint"])
             .output()
-            .is_ok_and(|out| {
-                let status = String::from_utf8_lossy(&out.stdout);
-                out.status.success()
-                    && status.lines().any(|l| l == "Active=yes")
-                    && status.lines().any(|l| l == "LockedHint=no")
-            })
+        else {
+            // Fail open gracefully if `loginctl` cannot be spawned.
+            return true;
+        };
+        if !out.status.success() {
+            // Fail open gracefully when `XDG_SESSION_ID` is unset (e.g. non-logind shells).
+            return std::env::var_os("XDG_SESSION_ID")
+                .map(|v| v.is_empty())
+                .unwrap_or(true);
+        }
+        let status = String::from_utf8_lossy(&out.stdout);
+        let active_ok = !status.lines().any(|l| l == "Active=no");
+        let unlocked_ok = !status.lines().any(|l| l == "LockedHint=yes");
+        active_ok && unlocked_ok
     }
 
     struct Monitor(Arc<AtomicBool>);
@@ -247,9 +265,13 @@ mod right_alt {
     pub fn configure(app: &AppHandle, enabled: bool) -> Result<(), AppError> {
         if let Some(monitor) = app.try_state::<Monitor>() {
             monitor.0.store(enabled, Ordering::Release);
+            if !enabled {
+                PTT_MODIFIER_HELD.store(false, Ordering::Release);
+            }
             return Ok(());
         }
         if !enabled {
+            PTT_MODIFIER_HELD.store(false, Ordering::Release);
             return Ok(());
         }
         let mut devices = keyboards();
@@ -262,7 +284,8 @@ mod right_alt {
             .spawn(move || {
                 let state = handle.state::<Arc<AppState>>();
                 let mut hold = Hold::default();
-                let mut check_lock = Instant::now();
+                let mut session_unlocked = query_session_unlocked();
+                let mut check_lock = Instant::now() + LOCK_CHECK_INTERVAL;
                 let mut rescan = Instant::now() + Duration::from_secs(3);
                 while !state.is_quitting() {
                     let enabled = running.load(Ordering::Acquire);
@@ -270,40 +293,73 @@ mod right_alt {
                     if !enabled {
                         devices.clear();
                         rescan = now;
-                    } else if now >= rescan {
+                        PTT_MODIFIER_HELD.store(false, Ordering::Release);
+                    } else if now >= rescan && !matches!(hold, Hold::Pending(_) | Hold::Active) {
                         devices = keyboards();
                         rescan = now + Duration::from_secs(3);
                     }
+
                     let down = devices.iter().any(|f| right_alt(f, false) == Some(true));
-                    if down && matches!(hold, Hold::Active) && now >= check_lock {
-                        check_lock = now + Duration::from_secs(1);
-                        if !unlocked() {
-                            hold = Hold::Ignored;
-                            let _ = state.cancel_dictation(&handle);
+
+                    // Refresh logind lock state only periodically and never synchronously on a
+                    // press or release edge so key transitions stay < 8 ms.
+                    if enabled && now >= check_lock && !matches!(hold, Hold::Pending(_)) {
+                        let on_edge = (down && matches!(hold, Hold::Idle))
+                            || (!down && matches!(hold, Hold::Active));
+                        if !on_edge {
+                            check_lock = now + LOCK_CHECK_INTERVAL;
+                            session_unlocked = query_session_unlocked();
+                            if !session_unlocked && matches!(hold, Hold::Active) {
+                                hold = Hold::Ignored;
+                                PTT_MODIFIER_HELD.store(false, Ordering::Release);
+                                let _ = state.cancel_dictation(&handle);
+                            }
                         }
                     }
-                    if hold.update(down, now, || {
-                        check_lock = now + Duration::from_secs(1);
-                        matches!(
-                            state.current_pipeline_state(),
-                            PipelineState::Idle | PipelineState::Error
-                        ) && unlocked()
-                            && state
-                                .start_dictation(&handle, DictationSource::PushToTalk)
-                                .is_ok()
-                    }) {
-                        if unlocked() {
+
+                    if !down {
+                        // Clear before stop_dictation so Thread 4 immediately sees the release.
+                        PTT_MODIFIER_HELD.store(false, Ordering::Release);
+                    }
+
+                    let stopped = hold.update(down, now, || {
+                        if !session_unlocked
+                            || !matches!(
+                                state.current_pipeline_state(),
+                                PipelineState::Idle | PipelineState::Error
+                            )
+                        {
+                            return false;
+                        }
+                        PTT_MODIFIER_HELD.store(true, Ordering::Release);
+                        state
+                            .start_dictation(&handle, DictationSource::PushToTalk)
+                            .is_ok()
+                    });
+
+                    PTT_MODIFIER_HELD.store(
+                        enabled && down && matches!(hold, Hold::Pending(_) | Hold::Active),
+                        Ordering::Release,
+                    );
+
+                    if stopped {
+                        if session_unlocked {
                             let _ = state.stop_dictation(&handle);
                         } else {
                             let _ = state.cancel_dictation(&handle);
                         }
                     }
-                    std::thread::sleep(if devices.is_empty() {
+
+                    let sleep_dur = if devices.is_empty() {
                         Duration::from_millis(250)
+                    } else if matches!(hold, Hold::Pending(_) | Hold::Active) {
+                        POLL_ACTIVE
                     } else {
                         POLL
-                    });
+                    };
+                    std::thread::sleep(sleep_dur);
                 }
+                PTT_MODIFIER_HELD.store(false, Ordering::Release);
             })
             .map_err(|e| AppError::Shortcut(e.to_string()))?;
         app.manage(Monitor(flag));
@@ -333,6 +389,7 @@ mod right_alt {
 
 /// Registers configured global shortcuts with 30 ms Toggle / Push-to-Talk debounce.
 pub fn register_shortcuts(app: &AppHandle, shortcuts: &ShortcutsSettings) -> Result<(), AppError> {
+    PTT_MODIFIER_HELD.store(false, Ordering::Release);
     let manager = app.global_shortcut();
     let _ = manager.unregister_all();
 
@@ -375,9 +432,16 @@ pub fn register_shortcuts(app: &AppHandle, shortcuts: &ShortcutsSettings) -> Res
                 if same_key_ptt {
                     match event.state {
                         ShortcutState::Pressed => {
-                            let _ = state.start_dictation(app_handle, DictationSource::Hotkey);
+                            PTT_MODIFIER_HELD.store(true, Ordering::Release);
+                            if state
+                                .start_dictation(app_handle, DictationSource::PushToTalk)
+                                .is_err()
+                            {
+                                PTT_MODIFIER_HELD.store(false, Ordering::Release);
+                            }
                         }
                         ShortcutState::Released => {
+                            PTT_MODIFIER_HELD.store(false, Ordering::Release);
                             let _ = state.stop_dictation(app_handle);
                         }
                     }
@@ -411,9 +475,16 @@ pub fn register_shortcuts(app: &AppHandle, shortcuts: &ShortcutsSettings) -> Res
                 let state = app_handle.state::<Arc<AppState>>();
                 match event.state {
                     ShortcutState::Pressed => {
-                        let _ = state.start_dictation(app_handle, DictationSource::Hotkey);
+                        PTT_MODIFIER_HELD.store(true, Ordering::Release);
+                        if state
+                            .start_dictation(app_handle, DictationSource::PushToTalk)
+                            .is_err()
+                        {
+                            PTT_MODIFIER_HELD.store(false, Ordering::Release);
+                        }
                     }
                     ShortcutState::Released => {
+                        PTT_MODIFIER_HELD.store(false, Ordering::Release);
                         let _ = state.stop_dictation(app_handle);
                     }
                 }

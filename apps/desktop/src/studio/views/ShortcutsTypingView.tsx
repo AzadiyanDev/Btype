@@ -1,5 +1,5 @@
 import { Check, Copy } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { cn } from '../../components/ui/cn';
 import {
   Button,
@@ -12,6 +12,7 @@ import {
   Switch,
 } from '../../components/ui/primitives';
 import type { StudioStrings } from '../../shared/i18n';
+import { useDebouncedSlider } from '../../shared/useDebouncedSlider';
 import type {
   AppConfig,
   AppConfigPatch,
@@ -34,7 +35,7 @@ const RESERVED_SHORTCUTS = new Set([
   'Alt+Tab',
   'Alt+F4',
   'Ctrl+Alt+Delete',
-  'Meta+L',
+  'Super+L',
   'Ctrl+C',
   'Ctrl+V',
   'Ctrl+X',
@@ -47,20 +48,77 @@ const INJECTION_MODES: readonly InjectionMode[] = [
   'overlay_only',
 ];
 
+const MODIFIER_CODES = new Set([
+  'ControlLeft',
+  'ControlRight',
+  'AltLeft',
+  'AltRight',
+  'ShiftLeft',
+  'ShiftRight',
+  'MetaLeft',
+  'MetaRight',
+]);
+
+const CODE_SYMBOL_MAP: Record<string, string> = {
+  Space: 'Space',
+  Enter: 'Enter',
+  Tab: 'Tab',
+  Backspace: 'Backspace',
+  Delete: 'Delete',
+  Insert: 'Insert',
+  Home: 'Home',
+  End: 'End',
+  PageUp: 'PageUp',
+  PageDown: 'PageDown',
+  ArrowUp: 'Up',
+  ArrowDown: 'Down',
+  ArrowLeft: 'Left',
+  ArrowRight: 'Right',
+  Minus: '-',
+  Equal: '=',
+  BracketLeft: '[',
+  BracketRight: ']',
+  Backslash: '\\',
+  Semicolon: ';',
+  Quote: "'",
+  Backquote: '`',
+  Comma: ',',
+  Period: '.',
+  Slash: '/',
+};
+
+function mapPhysicalKeyCode(e: KeyboardEvent): string | null {
+  const code = e.code;
+  if (MODIFIER_CODES.has(code)) return null;
+  if (/^Key([A-Z])$/.test(code)) return code.slice(3);
+  if (/^Digit([0-9])$/.test(code)) return code.slice(5);
+  if (/^F([1-9]|1[0-2])$/.test(code)) return code;
+  if (code in CODE_SYMBOL_MAP) return CODE_SYMBOL_MAP[code] ?? null;
+
+  const keyName = e.key;
+  if (
+    !keyName ||
+    keyName === 'Dead' ||
+    keyName === 'Process' ||
+    keyName === 'Unidentified' ||
+    ['Control', 'Alt', 'Shift', 'Meta', 'OS'].includes(keyName)
+  ) {
+    return null;
+  }
+  if (keyName === ' ') return 'Space';
+  if (keyName.startsWith('Arrow')) return keyName.replace('Arrow', '');
+  return keyName.length === 1 ? keyName.toUpperCase() : keyName;
+}
+
 function formatKeyEventCombo(e: KeyboardEvent): string | null {
-  const modOnly = ['Control', 'Alt', 'Shift', 'Meta', 'OS'];
-  if (modOnly.includes(e.key)) return null;
+  const keyName = mapPhysicalKeyCode(e);
+  if (!keyName) return null;
 
   const mods: string[] = [];
   if (e.ctrlKey) mods.push('Ctrl');
   if (e.altKey) mods.push('Alt');
   if (e.shiftKey) mods.push('Shift');
   if (e.metaKey) mods.push('Super');
-
-  let keyName = e.key;
-  if (e.code === 'Space' || keyName === ' ') keyName = 'Space';
-  else if (keyName.length === 1) keyName = keyName.toUpperCase();
-  else if (keyName.startsWith('Arrow')) keyName = keyName.replace('Arrow', '');
 
   if (mods.length === 0 && !/^F([1-9]|1[0-2])$/.test(keyName)) {
     return null;
@@ -80,6 +138,27 @@ export function ShortcutsTypingView({
   );
   const [conflictMsg, setConflictMsg] = useState<string | null>(null);
   const [copiedCli, setCopiedCli] = useState(false);
+  const copiedTimerRef = useRef<number | null>(null);
+
+  const defaultDelayMs = platformCaps?.defaultClipboardRestoreDelayMs ?? 120;
+  const effectiveDelayMs =
+    config.injection.clipboardRestoreDelayMs ?? defaultDelayMs;
+
+  const restoreDelaySlider = useDebouncedSlider(
+    effectiveDelayMs,
+    (clipboardRestoreDelayMs) => {
+      void onUpdateConfig({ injection: { clipboardRestoreDelayMs } });
+    },
+  );
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+        copiedTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!recordingSlot) return;
@@ -88,7 +167,7 @@ export function ShortcutsTypingView({
       e.preventDefault();
       e.stopPropagation();
 
-      if (e.key === 'Escape') {
+      if (e.code === 'Escape' || e.key === 'Escape') {
         setRecordingSlot(null);
         setConflictMsg(null);
         return;
@@ -149,7 +228,13 @@ export function ShortcutsTypingView({
     try {
       await navigator.clipboard.writeText(cmd);
       setCopiedCli(true);
-      window.setTimeout(() => setCopiedCli(false), 1600);
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
+      copiedTimerRef.current = window.setTimeout(() => {
+        copiedTimerRef.current = null;
+        setCopiedCli(false);
+      }, 1600);
     } catch {
       onPushToast({ tone: 'warning', message: strings.studio.copyFailedToast });
     }
@@ -167,9 +252,6 @@ export function ShortcutsTypingView({
   );
 
   const isWayland = platformCaps?.displayServer === 'wayland';
-  const defaultDelayMs = platformCaps?.defaultClipboardRestoreDelayMs ?? 120;
-  const effectiveDelayMs =
-    config.injection.clipboardRestoreDelayMs ?? defaultDelayMs;
 
   const pttDisplay =
     recordingSlot === 'ptt'
@@ -432,8 +514,9 @@ export function ShortcutsTypingView({
                   dir="ltr"
                   className="font-mono-tech text-[12.5px] text-fg-secondary"
                 >
-                  {effectiveDelayMs} ms
-                  {config.injection.clipboardRestoreDelayMs === null
+                  {restoreDelaySlider.value} ms
+                  {config.injection.clipboardRestoreDelayMs === null &&
+                  restoreDelaySlider.value === defaultDelayMs
                     ? ` · ${strings.shortcuts.defaultTag}`
                     : ''}
                 </span>
@@ -444,17 +527,15 @@ export function ShortcutsTypingView({
                   min={60}
                   max={400}
                   step={10}
-                  value={effectiveDelayMs}
+                  value={restoreDelaySlider.value}
                   onChange={(e) =>
-                    void onUpdateConfig({
-                      injection: {
-                        clipboardRestoreDelayMs: Number.parseInt(
-                          e.target.value,
-                          10,
-                        ),
-                      },
-                    })
+                    restoreDelaySlider.setValue(
+                      Number.parseInt(e.target.value, 10),
+                    )
                   }
+                  onPointerUp={restoreDelaySlider.flush}
+                  onKeyUp={restoreDelaySlider.flush}
+                  onBlur={restoreDelaySlider.flush}
                   aria-label={strings.shortcuts.restoreDelayTitle}
                 />
                 <div className="flex items-center justify-between text-[11.5px] text-fg-muted">
@@ -464,11 +545,12 @@ export function ShortcutsTypingView({
                   {config.injection.clipboardRestoreDelayMs !== null ? (
                     <button
                       type="button"
-                      onClick={() =>
+                      onClick={() => {
+                        restoreDelaySlider.cancel();
                         void onUpdateConfig({
                           injection: { clipboardRestoreDelayMs: null },
-                        })
-                      }
+                        });
+                      }}
                       className="cursor-pointer text-fg-secondary underline-offset-2 hover:text-fg hover:underline"
                     >
                       {strings.shortcuts.resetDelay(defaultDelayMs)}

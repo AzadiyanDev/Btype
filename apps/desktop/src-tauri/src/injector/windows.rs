@@ -2,6 +2,7 @@ use crate::injector::{
     is_terminal_class_or_exe, resolve_settle_delay_ms, DisplayServer, InjectionMode,
     InjectionNotice, InjectionNoticeKind, InjectionRequest,
 };
+use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStringExt;
@@ -28,8 +29,42 @@ const CF_HDROP: u32 = 15;
 const CF_DIB: u32 = 8;
 const VK_V: u16 = 0x56;
 
+struct WindowsSessionClipboard {
+    previous_text: Option<String>,
+    expected_seq: u32,
+    restore_delay_ms: Option<u32>,
+}
+
+thread_local! {
+    /// Tracks whether the one-time non-PTT modifier release wait already ran this session.
+    static WINDOWS_MODIFIERS_SETTLED: Cell<bool> = const { Cell::new(false) };
+    /// Session-scoped clipboard snapshot (captured once, restored once on `end_session`).
+    static WINDOWS_SESSION_CLIPBOARD: RefCell<Option<WindowsSessionClipboard>> = const { RefCell::new(None) };
+}
+
+/// Resets per-session Windows modifier/clipboard state before a new dictation session starts.
+pub fn begin_session() {
+    WINDOWS_MODIFIERS_SETTLED.with(|s| s.set(false));
+    restore_windows_session_clipboard_if_any();
+}
+
+/// Performs the single session-end settle delay and sequence-guarded clipboard restore on Windows.
+pub fn end_session() {
+    WINDOWS_MODIFIERS_SETTLED.with(|s| s.set(false));
+    restore_windows_session_clipboard_if_any();
+}
+
+fn restore_windows_session_clipboard_if_any() {
+    let Some(sess) = WINDOWS_SESSION_CLIPBOARD.with(|slot| slot.borrow_mut().take()) else {
+        return;
+    };
+    let settle_ms = resolve_settle_delay_ms(sess.restore_delay_ms, DisplayServer::Windows);
+    thread::sleep(Duration::from_millis(settle_ms));
+    conditional_restore_win32(sess.previous_text.as_deref(), sess.expected_seq);
+}
+
 /// Executes Windows 10/11 OS text injection with full UTF-16 BMP+surrogate `SendInput`,
-/// terminal paste detection, 5-step atomic Clipboard-Swap, and UIPI elevation detection.
+/// terminal paste detection, session-scoped atomic Clipboard-Swap, and UIPI elevation detection.
 pub fn inject(req: &InjectionRequest) -> Option<InjectionNotice> {
     let fg_hwnd = unsafe { GetForegroundWindow() };
     if fg_hwnd.is_null() {
@@ -49,7 +84,12 @@ pub fn inject(req: &InjectionRequest) -> Option<InjectionNotice> {
     let fg_exe = query_process_exe(fg_pid).unwrap_or_default();
     let is_terminal = req.force_terminal_paste || is_terminal_class_or_exe(&fg_exe);
 
-    wait_for_modifiers_released(Duration::from_millis(150));
+    // Only wait for hotkey modifiers once on the first chunk of a non-PTT session.
+    if !WINDOWS_MODIFIERS_SETTLED.with(|s| s.replace(true))
+        && !crate::hotkeys::is_ptt_modifier_held()
+    {
+        wait_for_modifiers_released(Duration::from_millis(150));
+    }
 
     let utf16_units: Vec<u16> = req.text.encode_utf16().collect();
     let prefer_unicode_sendinput = req.mode == InjectionMode::AutoType
@@ -70,7 +110,7 @@ pub fn inject(req: &InjectionRequest) -> Option<InjectionNotice> {
         });
     }
 
-    // 5-Step Clipboard-Swap path (Clipboard-Safe, bursts > 32 chars, multi-line, or terminals).
+    // Session-scoped Clipboard-Swap path (Clipboard-Safe, large bursts, multi-line, or terminals).
     inject_via_clipboard_swap(req, fg_hwnd, is_terminal, &utf16_units)
 }
 
@@ -80,18 +120,37 @@ fn inject_via_clipboard_swap(
     is_terminal: bool,
     utf16_units: &[u16],
 ) -> Option<InjectionNotice> {
-    // Step 1: Snapshot & binary/file-drop protection (`CF_HDROP` or `CF_DIB` without text).
-    if has_non_restorable_clipboard() {
-        // Never clobber file drops; fall back to direct SendInput if single-line
-        if !req.text.contains('\n') && send_unicode_utf16(utf16_units) {
-            return None;
+    // Step 1: Session-scoped snapshot & binary/file-drop protection (`CF_HDROP` or `CF_DIB` without text).
+    let mut need_snapshot = true;
+    WINDOWS_SESSION_CLIPBOARD.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if let Some(sess) = guard.as_mut() {
+            let current_seq = unsafe { GetClipboardSequenceNumber() };
+            if current_seq == sess.expected_seq {
+                if req.clipboard_restore_delay_ms.is_some() {
+                    sess.restore_delay_ms = req.clipboard_restore_delay_ms;
+                }
+                need_snapshot = false;
+            } else {
+                *guard = None;
+            }
         }
-        return Some(InjectionNotice {
-            kind: InjectionNoticeKind::ClipboardPreservedBinary,
-            message: "Preserved file/image on clipboard instead of overwriting it.".into(),
-        });
+    });
+
+    let mut fresh_previous = None;
+    if need_snapshot {
+        if has_non_restorable_clipboard() {
+            // Never clobber file drops; fall back to direct SendInput if single-line
+            if !req.text.contains('\n') && send_unicode_utf16(utf16_units) {
+                return None;
+            }
+            return Some(InjectionNotice {
+                kind: InjectionNoticeKind::ClipboardPreservedBinary,
+                message: "Preserved file/image on clipboard instead of overwriting it.".into(),
+            });
+        }
+        fresh_previous = Some(read_clipboard_unicode_text());
     }
-    let previous_text = read_clipboard_unicode_text();
 
     // Step 2: Write UTF-16 payload with Windows clipboard history/cloud exclusion hints.
     let Ok(seq_after_write) = write_clipboard_with_exclusions(&req.text) else {
@@ -101,11 +160,26 @@ fn inject_via_clipboard_swap(
         });
     };
 
-    // Step 3: Focus & modifier guard + send paste chord.
-    wait_for_modifiers_released(Duration::from_millis(150));
+    WINDOWS_SESSION_CLIPBOARD.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if let Some(previous_text) = fresh_previous {
+            *guard = Some(WindowsSessionClipboard {
+                previous_text,
+                expected_seq: seq_after_write,
+                restore_delay_ms: req.clipboard_restore_delay_ms,
+            });
+        } else if let Some(sess) = guard.as_mut() {
+            sess.expected_seq = seq_after_write;
+            if req.clipboard_restore_delay_ms.is_some() {
+                sess.restore_delay_ms = req.clipboard_restore_delay_ms;
+            }
+        }
+    });
+
+    // Step 3: Focus guard + atomic paste chord (no duplicate 150 ms modifier sleep!).
     let current_hwnd = unsafe { GetForegroundWindow() };
     if current_hwnd.is_null() {
-        conditional_restore_win32(previous_text.as_deref(), seq_after_write);
+        restore_windows_session_clipboard_if_any();
         return None;
     }
     let mut current_pid: u32 = 0;
@@ -113,7 +187,7 @@ fn inject_via_clipboard_swap(
         GetWindowThreadProcessId(current_hwnd, &mut current_pid);
     }
     if current_pid == std::process::id() || current_hwnd != initial_hwnd {
-        conditional_restore_win32(previous_text.as_deref(), seq_after_write);
+        restore_windows_session_clipboard_if_any();
         return None;
     }
 
@@ -125,26 +199,42 @@ fn inject_via_clipboard_swap(
 
     if !paste_ok {
         // UIPI blocked paste — keep dictated text on clipboard so user can press Ctrl+V!
+        WINDOWS_SESSION_CLIPBOARD.with(|slot| *slot.borrow_mut() = None);
         return Some(InjectionNotice {
             kind: InjectionNoticeKind::UipiBlocked,
             message: "Admin window detected — text copied, press Ctrl+V.".into(),
         });
     }
 
-    // Step 4: Settle delay (`120 ms` default or `60..=400 ms` override).
-    let settle_ms = resolve_settle_delay_ms(req.clipboard_restore_delay_ms, DisplayServer::Windows);
-    thread::sleep(Duration::from_millis(settle_ms));
-
-    // Step 5: Sequence-number guarded conditional restore.
-    conditional_restore_win32(previous_text.as_deref(), seq_after_write);
+    // Brief inter-paste settle; full settle + sequence-guarded restore runs once in `end_session`.
+    thread::sleep(Duration::from_millis(35));
     None
+}
+
+fn is_vk_down(vk: u16) -> bool {
+    (unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000) != 0
+}
+
+/// Unassigned Win32 menu-mask VK tapped before releasing Alt (`VK_MENU`) so classic Win32
+/// apps (Notepad, Explorer, Office) do not activate the window menu bar (`SC_KEYMENU`).
+const VK_MENU_MASK: u16 = 0xE8;
+
+fn push_alt_release_if_held(inputs: &mut Vec<INPUT>) {
+    if is_vk_down(VK_MENU) {
+        inputs.push(make_vk_input(VK_MENU_MASK, 0));
+        inputs.push(make_vk_input(VK_MENU_MASK, KEYEVENTF_KEYUP));
+        inputs.push(make_vk_input(VK_MENU, KEYEVENTF_KEYUP));
+    }
 }
 
 fn send_unicode_utf16(units: &[u16]) -> bool {
     if units.is_empty() {
         return true;
     }
-    let mut inputs = Vec::with_capacity(units.len() * 2);
+    // If Alt (`VK_MENU`) is held (e.g. PTT), mask + release it atomically in the same batch so
+    // Windows neither interprets Unicode units as `WM_SYSCHAR` nor activates the menu bar.
+    let mut inputs = Vec::with_capacity(units.len() * 2 + 3);
+    push_alt_release_if_held(&mut inputs);
     for &unit in units {
         inputs.push(make_unicode_input(unit, 0));
         inputs.push(make_unicode_input(unit, KEYEVENTF_KEYUP));
@@ -160,12 +250,12 @@ fn send_unicode_utf16(units: &[u16]) -> bool {
 }
 
 fn send_ctrl_v() -> bool {
-    let inputs = [
-        make_vk_input(VK_CONTROL, 0),
-        make_vk_input(VK_V, 0),
-        make_vk_input(VK_V, KEYEVENTF_KEYUP),
-        make_vk_input(VK_CONTROL, KEYEVENTF_KEYUP),
-    ];
+    let mut inputs = Vec::with_capacity(7);
+    push_alt_release_if_held(&mut inputs);
+    inputs.push(make_vk_input(VK_CONTROL, 0));
+    inputs.push(make_vk_input(VK_V, 0));
+    inputs.push(make_vk_input(VK_V, KEYEVENTF_KEYUP));
+    inputs.push(make_vk_input(VK_CONTROL, KEYEVENTF_KEYUP));
     let sent = unsafe {
         SendInput(
             inputs.len() as u32,
@@ -177,12 +267,12 @@ fn send_ctrl_v() -> bool {
 }
 
 fn send_shift_insert() -> bool {
-    let inputs = [
-        make_vk_input(VK_SHIFT, 0),
-        make_vk_input(VK_INSERT, 0),
-        make_vk_input(VK_INSERT, KEYEVENTF_KEYUP),
-        make_vk_input(VK_SHIFT, KEYEVENTF_KEYUP),
-    ];
+    let mut inputs = Vec::with_capacity(7);
+    push_alt_release_if_held(&mut inputs);
+    inputs.push(make_vk_input(VK_SHIFT, 0));
+    inputs.push(make_vk_input(VK_INSERT, 0));
+    inputs.push(make_vk_input(VK_INSERT, KEYEVENTF_KEYUP));
+    inputs.push(make_vk_input(VK_SHIFT, KEYEVENTF_KEYUP));
     let sent = unsafe {
         SendInput(
             inputs.len() as u32,
@@ -227,9 +317,7 @@ fn wait_for_modifiers_released(timeout: Duration) {
     let vks = [VK_MENU, VK_CONTROL, VK_SHIFT, VK_LWIN, VK_RWIN];
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        let any_down = vks
-            .iter()
-            .any(|&vk| (unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000) != 0);
+        let any_down = vks.iter().any(|&vk| is_vk_down(vk));
         if !any_down {
             return;
         }

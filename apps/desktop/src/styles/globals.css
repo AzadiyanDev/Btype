@@ -336,3 +336,56 @@ input[type="range"].vtot-slider::-moz-range-thumb {
 ::-webkit-scrollbar-thumb:hover {
   background: var(--scrollbar-thumb-hover);
 }
+
+/* ============================================================================
+   View & Toast CSS Transitions (Zero-JS replacement for motion/react)
+   ============================================================================ */
+
+@keyframes vtot-view-enter {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes vtot-toast-enter {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.vtot-view-enter {
+  animation: vtot-view-enter 140ms var(--ease-out) both;
+}
+
+.vtot-toast-enter {
+  animation: vtot-toast-enter 140ms var(--ease-out) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .vtot-view-enter,
+  .vtot-toast-enter,
+  .animate-spin {
+    animation: none !important;
+  }
+
+  button:active {
+    transform: none !important;
+  }
+
+  input[type="range"].vtot-slider::-webkit-slider-thumb,
+  input[type="range"].vtot-slider:hover::-webkit-slider-thumb,
+  input[type="range"].vtot-slider:active::-webkit-slider-thumb {
+    transition: none;
+    transform: none;
+  }
+}

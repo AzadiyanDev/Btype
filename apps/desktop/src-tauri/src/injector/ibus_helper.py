@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Persistent zero-clipboard IBus Unicode injector bridge for VtoT.
+"""Persistent zero-clipboard IBus Unicode injector bridge for Btype.
 
-Dynamically registers an ephemeral IBus engine (`vtot-input`) on the active user
+Dynamically registers an ephemeral IBus engine (`btype-input`) on the active user
 `ibus-daemon` session without root privileges or static XML installation.
-Commits arbitrary Unicode (Persian, ZWNJ U+200C, English, punctuation) straight
-into the focused client via `IBus.Engine.commit_text()` with zero clipboard writes,
-then cleanly restores the user's previous keyboard engine.
+Pins the engine across an active dictation session via `begin`/`commit`/`end`
+commands, committing arbitrary Unicode (Persian, ZWNJ U+200C, English, punctuation)
+straight into the focused client via `IBus.Engine.commit_text()` with zero clipboard
+writes, then cleanly restores the user's previous keyboard engine.
 """
 
 import json
@@ -23,10 +24,11 @@ from gi.repository import GLib, IBus
 
 ENGINE_NAME = "btype-input"
 COMPONENT_NAME = "org.freedesktop.IBus.Btype"
-ACTIVATE_TIMEOUT_MS = 260
-FOCUS_SETTLE_MS = 18
-END_FLUSH_MS = 25
-IDLE_RESTORE_MS = 450
+ACTIVATE_TIMEOUT_MS = 130
+FOCUS_SETTLE_MS = 10
+END_FLUSH_MS = 20
+IDLE_RESTORE_MS = 2000
+SESSION_WATCHDOG_MS = 30000
 
 
 def write_reply(obj: dict) -> None:
@@ -71,6 +73,13 @@ class Controller:
         self.loop = loop
         self.active_engine: VtotEngine | None = None
         self.saved_prev: str | None = None
+        self.cached_fallback_engine: str | None = None
+        self.fallback_resolved = False
+        self.session_active = False
+        self.activating = False
+        self.restoring_prev = False
+        self._restore_callbacks: list = []
+        self.pending_begin = False
         self.pending_text: str | None = None
         self.activate_timer: int | None = None
         self.settle_timer: int | None = None
@@ -84,6 +93,13 @@ class Controller:
             GLib.source_remove(tid)
             setattr(self, attr, None)
 
+    def _is_our_global_engine(self) -> bool:
+        try:
+            cur = self.bus.get_global_engine()
+            return cur is not None and cur.get_name() == ENGINE_NAME
+        except Exception:
+            return False
+
     def capture_prev_engine(self) -> None:
         if self.saved_prev:
             return
@@ -93,17 +109,25 @@ class Controller:
                 name = cur.get_name()
                 if name and name != ENGINE_NAME:
                     self.saved_prev = name
+                    self.cached_fallback_engine = name
+                    self.fallback_resolved = True
                     return
         except Exception:
             pass
-        self.saved_prev = fallback_engine_from_gsettings(self.bus)
+        if not self.fallback_resolved:
+            self.cached_fallback_engine = fallback_engine_from_gsettings(self.bus)
+            self.fallback_resolved = True
+        self.saved_prev = self.cached_fallback_engine
 
     def schedule_idle_restore(self) -> None:
         self.cancel_timer("idle_timer")
-        self.idle_timer = GLib.timeout_add(IDLE_RESTORE_MS, self._on_idle_restore)
+        delay = SESSION_WATCHDOG_MS if self.session_active else IDLE_RESTORE_MS
+        self.idle_timer = GLib.timeout_add(delay, self._on_idle_restore)
 
     def _on_idle_restore(self) -> bool:
         self.idle_timer = None
+        self.session_active = False
+        self.pending_begin = False
         self.restore_prev_engine(done_cb=None)
         return False
 
@@ -111,31 +135,130 @@ class Controller:
         self.cancel_timer("idle_timer")
         self.cancel_timer("settle_timer")
         self.cancel_timer("activate_timer")
+        if self.restoring_prev:
+            if done_cb:
+                self._restore_callbacks.append(done_cb)
+            return
+
         target = self.saved_prev
         self.saved_prev = None
         self.active_engine = None
+        self.activating = False
         if not target or target == ENGINE_NAME:
             if done_cb:
                 done_cb()
+            self._resume_after_restore()
             return
 
+        self.restoring_prev = True
+        if done_cb:
+            self._restore_callbacks.append(done_cb)
+
         def on_done(b, res):
+            self.restoring_prev = False
             try:
                 b.set_global_engine_async_finish(res)
             except Exception:
                 pass
-            if done_cb:
-                done_cb()
+            callbacks = self._restore_callbacks
+            self._restore_callbacks = []
+            for cb in callbacks:
+                try:
+                    cb()
+                except Exception:
+                    pass
+            self._resume_after_restore()
 
         try:
             self.bus.set_global_engine_async(target, 1500, None, on_done)
         except Exception:
-            if done_cb:
-                done_cb()
+            self.restoring_prev = False
+            callbacks = self._restore_callbacks
+            self._restore_callbacks = []
+            for cb in callbacks:
+                try:
+                    cb()
+                except Exception:
+                    pass
+            self._resume_after_restore()
+
+    def _resume_after_restore(self) -> None:
+        if self.shutting_down:
+            self.pending_begin = False
+            self.pending_text = None
+            return
+        if self.pending_text is not None:
+            self.pending_begin = False
+            self.capture_prev_engine()
+            self.cancel_timer("activate_timer")
+            self.activate_timer = GLib.timeout_add(
+                ACTIVATE_TIMEOUT_MS, self._on_activate_timeout
+            )
+            self._activate_engine_async()
+        elif self.pending_begin:
+            self.pending_begin = False
+            self.capture_prev_engine()
+            self._activate_engine_async()
+
+    def _activate_engine_async(self) -> None:
+        if self.activating or self.shutting_down:
+            return
+        self.activating = True
+
+        def on_set_done(b, res):
+            self.activating = False
+            try:
+                ok = b.set_global_engine_async_finish(res)
+            except Exception:
+                ok = False
+            if self.shutting_down:
+                return
+            if not ok and self.pending_text is not None:
+                self.pending_text = None
+                self.cancel_timer("activate_timer")
+                self.restore_prev_engine(
+                    done_cb=lambda: write_reply({"ok": False, "reason": "set_engine_failed"})
+                )
+
+        try:
+            self.bus.set_global_engine_async(ENGINE_NAME, 1500, None, on_set_done)
+        except Exception:
+            self.activating = False
+            if self.pending_text is not None:
+                self.pending_text = None
+                self.cancel_timer("activate_timer")
+                self.restore_prev_engine(
+                    done_cb=lambda: write_reply({"ok": False, "reason": "dbus_error"})
+                )
+
+    def handle_begin(self) -> None:
+        self.session_active = True
+        self.cancel_timer("idle_timer")
+        if self.end_timer is not None:
+            self.cancel_timer("end_timer")
+            write_reply({"ok": True})
+
+        self.schedule_idle_restore()
+
+        if self.active_engine is not None and self.active_engine.is_ready:
+            write_reply({"ok": True})
+            return
+
+        if self.restoring_prev:
+            self.pending_begin = True
+            write_reply({"ok": True})
+            return
+
+        self.capture_prev_engine()
+        if not self._is_our_global_engine():
+            self._activate_engine_async()
+        write_reply({"ok": True})
 
     def handle_commit(self, text: str) -> None:
         self.cancel_timer("idle_timer")
-        self.cancel_timer("end_timer")
+        if self.end_timer is not None:
+            self.cancel_timer("end_timer")
+            write_reply({"ok": True})
 
         if self.active_engine is not None and self.active_engine.is_ready:
             try:
@@ -146,31 +269,34 @@ class Controller:
             except Exception:
                 self.active_engine = None
 
-        self.capture_prev_engine()
+        # Some toolkits emit `do_enable` without a separate `do_focus_in` when
+        # re-activating `ENGINE_NAME` or after `begin` already switched the global engine.
+        if (
+            self.active_engine is not None
+            and self.active_engine.enabled
+            and not self.active_engine.lost_focus
+            and not self.restoring_prev
+            and self._is_our_global_engine()
+        ):
+            try:
+                self.active_engine.commit_text(IBus.Text.new_from_string(text))
+                self.schedule_idle_restore()
+                write_reply({"ok": True})
+                return
+            except Exception:
+                self.active_engine = None
+
         self.pending_text = text
+        if self.restoring_prev:
+            # Wait for in-flight restore to finish; `_resume_after_restore` will activate.
+            return
+
+        self.capture_prev_engine()
         self.cancel_timer("activate_timer")
         self.activate_timer = GLib.timeout_add(
             ACTIVATE_TIMEOUT_MS, self._on_activate_timeout
         )
-
-        def on_set_done(b, res):
-            try:
-                ok = b.set_global_engine_async_finish(res)
-            except Exception:
-                ok = False
-            if not ok and self.pending_text is not None:
-                self.pending_text = None
-                self.restore_prev_engine(
-                    done_cb=lambda: write_reply({"ok": False, "reason": "set_engine_failed"})
-                )
-
-        try:
-            self.bus.set_global_engine_async(ENGINE_NAME, 1500, None, on_set_done)
-        except Exception:
-            self.pending_text = None
-            self.restore_prev_engine(
-                done_cb=lambda: write_reply({"ok": False, "reason": "dbus_error"})
-            )
+        self._activate_engine_async()
 
     def on_engine_ready(self, engine: "VtotEngine") -> None:
         self.active_engine = engine
@@ -181,14 +307,23 @@ class Controller:
             return
         self.settle_timer = GLib.timeout_add(FOCUS_SETTLE_MS, self._flush_pending)
 
-    def _flush_pending(self) -> bool:
+    def _flush_pending(self, allow_enabled_only: bool = False) -> bool:
         self.settle_timer = None
         text = self.pending_text
         self.pending_text = None
         if text is None:
             return False
         engine = self.active_engine
-        if engine is None or not engine.is_ready:
+        can_commit = engine is not None and (
+            engine.is_ready
+            or (
+                allow_enabled_only
+                and engine.enabled
+                and not engine.lost_focus
+                and self._is_our_global_engine()
+            )
+        )
+        if not can_commit:
             self.restore_prev_engine(
                 done_cb=lambda: write_reply({"ok": False, "reason": "engine_lost"})
             )
@@ -207,8 +342,15 @@ class Controller:
         self.activate_timer = None
         if self.pending_text is None:
             return False
-        if self.active_engine is not None and self.active_engine.is_ready:
-            self._flush_pending()
+        if self.active_engine is not None and (
+            self.active_engine.is_ready
+            or (
+                self.active_engine.enabled
+                and not self.active_engine.lost_focus
+                and self._is_our_global_engine()
+            )
+        ):
+            self._flush_pending(allow_enabled_only=True)
             return False
         self.pending_text = None
         self.restore_prev_engine(
@@ -217,8 +359,13 @@ class Controller:
         return False
 
     def handle_end(self) -> None:
+        self.session_active = False
+        self.pending_begin = False
         self.cancel_timer("idle_timer")
         self.cancel_timer("end_timer")
+        if self.restoring_prev:
+            self._restore_callbacks.append(lambda: write_reply({"ok": True}))
+            return
         if not self.saved_prev:
             write_reply({"ok": True})
             return
@@ -234,6 +381,9 @@ class Controller:
         if self.shutting_down:
             return
         self.shutting_down = True
+        self.session_active = False
+        self.pending_begin = False
+        self.pending_text = None
         self.cancel_timer("end_timer")
 
         def finish() -> None:
@@ -254,6 +404,7 @@ class VtotEngine(IBus.Engine):
         super().__init__(**kwargs)
         self.enabled = False
         self.focused = False
+        self.lost_focus = False
 
     @property
     def is_ready(self) -> bool:
@@ -261,30 +412,36 @@ class VtotEngine(IBus.Engine):
 
     def do_enable(self) -> None:
         self.enabled = True
+        self.lost_focus = False
         if _CTRL is not None:
             _CTRL.on_engine_ready(self)
 
     def do_focus_in(self) -> None:
         self.focused = True
+        self.lost_focus = False
         if _CTRL is not None:
             _CTRL.on_engine_ready(self)
 
     def do_focus_in_id(self, _object_path: str, _client: str) -> None:
         self.focused = True
+        self.lost_focus = False
         if _CTRL is not None:
             _CTRL.on_engine_ready(self)
 
     def do_disable(self) -> None:
         self.enabled = False
         self.focused = False
+        self.lost_focus = False
         if _CTRL is not None and _CTRL.active_engine is self:
             _CTRL.active_engine = None
 
     def do_focus_out(self) -> None:
         self.focused = False
+        self.lost_focus = True
 
     def do_focus_out_id(self, _object_path: str) -> None:
         self.focused = False
+        self.lost_focus = True
 
     def do_process_key_event(self, _keyval: int, _keycode: int, _state: int) -> bool:
         # Never swallow physical keyboard input if the user types during dictation.
@@ -348,7 +505,9 @@ def main() -> int:
             except Exception:
                 continue
             cmd = msg.get("cmd")
-            if cmd == "commit":
+            if cmd == "begin":
+                GLib.idle_add(_CTRL.handle_begin)
+            elif cmd == "commit":
                 text = str(msg.get("text", ""))
                 GLib.idle_add(_CTRL.handle_commit, text)
             elif cmd == "end":

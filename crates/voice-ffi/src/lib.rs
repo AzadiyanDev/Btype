@@ -3,6 +3,7 @@
 //! Strictly uses flat serializable records, enums, errors, and callback interfaces — zero
 //! generic types, lifetime parameters, or untyped JSON blobs cross the FFI boundary.
 
+use crossbeam_channel::{bounded, select, Sender};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -82,7 +83,7 @@ impl From<PostProcConfigDto> for PostProcConfig {
             zwnj_ast_after_he: v.zwnj_ast_after_he,
             digit_policy: v.digit_policy.into(),
             voice_commands_enabled: v.voice_commands_enabled,
-            custom_replacements: Vec::new(),
+            ..PostProcConfig::default()
         }
     }
 }
@@ -208,7 +209,14 @@ pub struct VoiceEngineHandle {
     pipeline: Arc<CorePipeline>,
     config: Mutex<VoiceCoreConfig>,
     stopped: Arc<AtomicBool>,
+    shutdown_tx: Sender<()>,
     pump_thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Drop for VoiceEngineHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
 }
 
 #[uniffi::export]
@@ -230,26 +238,32 @@ impl VoiceEngineHandle {
 
         let stopped = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stopped);
+        let (shutdown_tx, shutdown_rx) = bounded::<()>(1);
         let tel_rx = pipeline.telemetry_receiver();
         let ev_rx = pipeline.event_receiver();
 
         let pump_thread = thread::Builder::new()
             .name("vtot-ffi-pump".into())
-            .spawn(move || {
-                while !stop_clone.load(Ordering::Acquire) {
-                    while let Ok(t) = tel_rx.try_recv() {
-                        listener.on_telemetry(t.into());
-                    }
-                    while let Ok(ev) = ev_rx.try_recv() {
-                        match ev {
+            .spawn(move || loop {
+                if stop_clone.load(Ordering::Acquire) {
+                    break;
+                }
+                select! {
+                    recv(shutdown_rx) -> _ => break,
+                    recv(tel_rx) -> res => match res {
+                        Ok(t) => listener.on_telemetry(t.into()),
+                        Err(_) => break,
+                    },
+                    recv(ev_rx) -> res => match res {
+                        Ok(ev) => match ev {
                             PipelineEvent::StateChanged(s) => listener.on_state_changed(s.into()),
                             PipelineEvent::Transcript(d) => listener.on_transcript(d.into()),
                             PipelineEvent::Error(msg) => {
                                 listener.on_error(VoiceCoreErrorDto::Stt { message: msg })
                             }
-                        }
-                    }
-                    thread::sleep(std::time::Duration::from_millis(8));
+                        },
+                        Err(_) => break,
+                    },
                 }
             })
             .map_err(|e| VoiceCoreErrorDto::InvalidState {
@@ -260,6 +274,7 @@ impl VoiceEngineHandle {
             pipeline,
             config: Mutex::new(config),
             stopped,
+            shutdown_tx,
             pump_thread: Mutex::new(Some(pump_thread)),
         }))
     }
@@ -319,11 +334,84 @@ impl VoiceEngineHandle {
 
     pub fn shutdown(&self) {
         self.stopped.store(true, Ordering::Release);
+        let _ = self.shutdown_tx.try_send(());
         self.pipeline.shutdown();
         if let Ok(mut guard) = self.pump_thread.lock() {
             if let Some(h) = guard.take() {
                 let _ = h.join();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    struct CountingListener {
+        dropped_flag: Arc<AtomicBool>,
+        states: Arc<AtomicUsize>,
+    }
+
+    impl Drop for CountingListener {
+        fn drop(&mut self) {
+            self.dropped_flag.store(true, Ordering::Release);
+        }
+    }
+
+    impl VoiceEventListener for CountingListener {
+        fn on_telemetry(&self, _telemetry: AudioTelemetryDto) {}
+        fn on_transcript(&self, _delta: TranscriptDeltaDto) {}
+        fn on_state_changed(&self, _state: PipelineStateDto) {
+            self.states.fetch_add(1, Ordering::Relaxed);
+        }
+        fn on_error(&self, _error: VoiceCoreErrorDto) {}
+    }
+
+    #[test]
+    fn dropping_voice_engine_handle_terminates_pump_thread_cleanly() {
+        let listener_dropped = Arc::new(AtomicBool::new(false));
+        let states = Arc::new(AtomicUsize::new(0));
+        let cfg = VoiceCoreConfig {
+            rnnoise_enabled: false,
+            vad_sensitivity: 0.5,
+            vad_hangover_ms: 400,
+            sample_rate_hz: 16_000,
+            languages: vec!["fa".into()],
+            postproc: PostProcConfigDto {
+                zwnj_enabled: true,
+                zwnj_ast_after_he: true,
+                digit_policy: DigitPolicyDto::PreserveModel,
+                voice_commands_enabled: true,
+            },
+        };
+
+        let handle = VoiceEngineHandle::new(
+            cfg,
+            Box::new(CountingListener {
+                dropped_flag: Arc::clone(&listener_dropped),
+                states: Arc::clone(&states),
+            }),
+        )
+        .expect("construct handle");
+
+        handle
+            .start_session(DictationModeDto::PushToTalk)
+            .expect("start session");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        // Drop WITHOUT calling explicit `shutdown()` — `Drop` must terminate and join pump thread,
+        // which drops `listener` deterministically before `drop(handle)` returns!
+        drop(handle);
+
+        assert!(
+            listener_dropped.load(Ordering::Acquire),
+            "vtot-ffi-pump thread was not joined cleanly on VoiceEngineHandle drop"
+        );
+        assert!(
+            states.load(Ordering::Relaxed) >= 1,
+            "expected at least one state change dispatched via select! pump"
+        );
     }
 }

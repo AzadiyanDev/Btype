@@ -60,6 +60,8 @@ interface Pass2Locations {
 }
 
 const THEME_CROSSFADE_S = 0.3;
+const MIN_FRAME_INTERVAL_MS = 15.2;
+const REDUCED_MOTION_SETTLE_S = 0.5;
 
 function compileShader(
   gl: WebGL2RenderingContext,
@@ -159,12 +161,17 @@ export class LiquidRingEngine {
 
   // Loop & lifecycle
   private paused = false;
+  private documentHidden = typeof document !== 'undefined' ? document.hidden : false;
   private disposed = false;
   private rafId: number | null = null;
   private lastFrameMs = 0;
+  private reducedMotionSettled = false;
+  private reducedMotionIdleSeconds = 0;
 
   private resizeObserver: ResizeObserver | null = null;
   private motionMediaQuery: MediaQueryList | null = null;
+  private dprMediaQuery: MediaQueryList | null = null;
+  private telemetryUnsub: (() => void) | null = null;
 
   private readonly handleContextLost = (e: Event): void => {
     e.preventDefault();
@@ -174,9 +181,10 @@ export class LiquidRingEngine {
 
   private readonly handleContextRestored = (): void => {
     this.contextLost = false;
+    this.updateCanvasBackingSize();
     if (this.initWebGLResources()) {
       this.usingCanvas2dFallback = false;
-      this.syncLoop();
+      this.wakeFromReducedMotion();
     } else {
       if (this.gl) {
         this.deleteWebGLResources(this.gl);
@@ -188,14 +196,45 @@ export class LiquidRingEngine {
   private readonly handleMotionChange = (e: MediaQueryListEvent): void => {
     this.reducedMotion = e.matches;
     this.physics.reducedMotion = e.matches;
+    this.wakeFromReducedMotion();
+  };
+
+  private readonly handleVisibilityChange = (): void => {
+    this.documentHidden = document.hidden;
+    if (this.documentHidden) {
+      this.stopLoop();
+    } else {
+      this.wakeFromReducedMotion();
+    }
+  };
+
+  private readonly handleDprChange = (): void => {
+    this.watchDprMediaQuery();
+    this.resize();
   };
 
   private readonly tick = (nowMs: number): void => {
     this.rafId = null;
-    if (this.disposed || this.paused || this.contextLost) return;
+    if (
+      this.disposed ||
+      this.paused ||
+      this.documentHidden ||
+      this.contextLost
+    ) {
+      return;
+    }
     if (this.physics.visualState === 'hidden') return;
 
-    const dt = this.lastFrameMs > 0 ? Math.min(0.05, Math.max(0.001, (nowMs - this.lastFrameMs) / 1000)) : 1 / 60;
+    // 60 fps frame pacing cap (saves 2x-2.75x GPU/CPU on 120/144/165 Hz displays)
+    if (this.lastFrameMs > 0 && nowMs - this.lastFrameMs < MIN_FRAME_INTERVAL_MS) {
+      this.rafId = window.requestAnimationFrame(this.tick);
+      return;
+    }
+
+    const dt =
+      this.lastFrameMs > 0
+        ? Math.min(0.05, Math.max(0.001, (nowMs - this.lastFrameMs) / 1000))
+        : 1 / 60;
     this.lastFrameMs = nowMs;
 
     // 1. Advance 300ms theme uniform crossfade
@@ -212,7 +251,7 @@ export class LiquidRingEngine {
     // 2. Sample zero-GC asymmetric audio envelope
     const smoothed = this.store.sample(dt);
 
-    // 3. Step viscoelastic fluid physics (2 substeps, < 0.25 ms)
+    // 3. Step viscoelastic fluid physics (1 fast substep during dictation, 2 with droplets/pull)
     this.physics.step(
       dt,
       smoothed,
@@ -235,7 +274,30 @@ export class LiquidRingEngine {
       this.renderWebGL2();
     }
 
-    if (!this.disposed && !this.paused && this.getVisualState() !== 'hidden') {
+    // In reduced-motion mode, pause rAF once settled in quiet listening state
+    if (
+      this.reducedMotion &&
+      this.physics.visualState === 'listening' &&
+      this.physics.voiceLevel < 0.01 &&
+      this.physics.errorFlashLevel < 0.001 &&
+      this.themeFadeElapsed >= THEME_CROSSFADE_S &&
+      !this.physics.hasActiveInteraction()
+    ) {
+      this.reducedMotionIdleSeconds += dt;
+      if (this.reducedMotionIdleSeconds >= REDUCED_MOTION_SETTLE_S) {
+        this.reducedMotionSettled = true;
+        return;
+      }
+    } else {
+      this.reducedMotionIdleSeconds = 0;
+    }
+
+    if (
+      !this.disposed &&
+      !this.paused &&
+      !this.documentHidden &&
+      this.getVisualState() !== 'hidden'
+    ) {
       this.rafId = window.requestAnimationFrame(this.tick);
     }
   };
@@ -263,7 +325,24 @@ export class LiquidRingEngine {
       this.reducedMotion = this.motionMediaQuery.matches;
       this.physics.reducedMotion = this.reducedMotion;
       this.motionMediaQuery.addEventListener('change', this.handleMotionChange);
+      this.watchDprMediaQuery();
     }
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', this.handleVisibilityChange);
+    }
+
+    this.telemetryUnsub = this.store.subscribe((store) => {
+      if (
+        this.reducedMotionSettled &&
+        (store.latest.rms > 0.015 ||
+          store.latest.vadActive ||
+          store.latest.state === 'speaking' ||
+          store.latest.state === 'processing')
+      ) {
+        this.wakeFromReducedMotion();
+      }
+    });
 
     this.canvas.addEventListener('webglcontextlost', this.handleContextLost, false);
     this.canvas.addEventListener('webglcontextrestored', this.handleContextRestored, false);
@@ -285,14 +364,18 @@ export class LiquidRingEngine {
   }
 
   public setConfig(patch: Partial<LiquidEngineConfig>): void {
+    let needsWake = false;
     if (patch.theme && patch.theme !== this.currentThemeId) {
       this.setTheme(patch.theme);
+      needsWake = true;
     }
     if (patch.opacity !== undefined) {
       this.opacity = Math.max(0.2, Math.min(1.0, patch.opacity));
+      needsWake = true;
     }
     if (patch.reactivity !== undefined) {
       this.reactivity = Math.max(0.25, Math.min(2.0, patch.reactivity));
+      needsWake = true;
     }
     if (
       patch.rendererCompatibilityMode !== undefined &&
@@ -302,9 +385,13 @@ export class LiquidRingEngine {
       if (this.gl && !this.contextLost) {
         this.allocateFieldFbo(this.gl);
       }
+      needsWake = true;
     }
     if (patch.onDismissComplete !== undefined) {
       this.onDismissComplete = patch.onDismissComplete;
+    }
+    if (needsWake && this.reducedMotionSettled) {
+      this.wakeFromReducedMotion();
     }
   }
 
@@ -315,6 +402,9 @@ export class LiquidRingEngine {
     this.themeFrom = cloneThemeUniforms(this.themeActive);
     this.themeTo = cloneThemeUniforms(next);
     this.themeFadeElapsed = 0;
+    if (this.reducedMotionSettled) {
+      this.wakeFromReducedMotion();
+    }
   }
 
   public setPaused(paused: boolean): void {
@@ -323,23 +413,23 @@ export class LiquidRingEngine {
     if (paused) {
       this.stopLoop();
     } else {
-      this.syncLoop();
+      this.wakeFromReducedMotion();
     }
   }
 
   public triggerAppear(): void {
     this.physics.triggerAppear();
-    this.syncLoop();
+    this.wakeFromReducedMotion();
   }
 
   public triggerDismiss(withErrorFlash = false): void {
     this.physics.triggerDismiss(withErrorFlash);
-    this.syncLoop();
+    this.wakeFromReducedMotion();
   }
 
   public setPipelineState(state: PipelineState): void {
     this.physics.setPipelineState(state, this.autoLifecycle);
-    this.syncLoop();
+    this.wakeFromReducedMotion();
   }
 
   public getVisualState(): VisualLifecycleState {
@@ -348,12 +438,12 @@ export class LiquidRingEngine {
 
   public triggerSplash(nx: number, ny: number): void {
     this.physics.triggerSplash(nx, ny);
-    this.syncLoop();
+    this.wakeFromReducedMotion();
   }
 
   public setPointerPull(active: boolean, nx: number, ny: number): void {
     this.physics.setPointerPull(active, nx, ny);
-    this.syncLoop();
+    this.wakeFromReducedMotion();
   }
 
   public resize(): void {
@@ -361,6 +451,9 @@ export class LiquidRingEngine {
     if (!changed) return;
     if (this.gl && !this.contextLost) {
       this.allocateFieldFbo(this.gl);
+    }
+    if (this.reducedMotionSettled) {
+      this.wakeFromReducedMotion();
     }
   }
 
@@ -377,6 +470,17 @@ export class LiquidRingEngine {
       this.motionMediaQuery.removeEventListener('change', this.handleMotionChange);
       this.motionMediaQuery = null;
     }
+    if (this.dprMediaQuery) {
+      this.dprMediaQuery.removeEventListener('change', this.handleDprChange);
+      this.dprMediaQuery = null;
+    }
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.handleVisibilityChange);
+    }
+    if (this.telemetryUnsub) {
+      this.telemetryUnsub();
+      this.telemetryUnsub = null;
+    }
 
     this.canvas.removeEventListener('webglcontextlost', this.handleContextLost);
     this.canvas.removeEventListener('webglcontextrestored', this.handleContextRestored);
@@ -388,18 +492,40 @@ export class LiquidRingEngine {
     this.ctx2d = null;
   }
 
+  private watchDprMediaQuery(): void {
+    if (this.dprMediaQuery) {
+      this.dprMediaQuery.removeEventListener('change', this.handleDprChange);
+      this.dprMediaQuery = null;
+    }
+    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+      const dpr = window.devicePixelRatio || 1;
+      this.dprMediaQuery = window.matchMedia(`(resolution: ${dpr}dppx)`);
+      this.dprMediaQuery.addEventListener('change', this.handleDprChange, {
+        once: true,
+      });
+    }
+  }
+
+  private wakeFromReducedMotion(): void {
+    this.reducedMotionSettled = false;
+    this.reducedMotionIdleSeconds = 0;
+    this.syncLoop();
+  }
+
   private syncLoop(): void {
     if (
       this.disposed ||
       this.paused ||
+      this.documentHidden ||
       this.contextLost ||
+      this.reducedMotionSettled ||
       this.physics.visualState === 'hidden'
     ) {
       this.stopLoop();
       return;
     }
     if (this.rafId === null) {
-      this.lastFrameMs = performance.now();
+      this.lastFrameMs = 0;
       this.rafId = window.requestAnimationFrame(this.tick);
     }
   }
@@ -409,6 +535,7 @@ export class LiquidRingEngine {
       window.cancelAnimationFrame(this.rafId);
       this.rafId = null;
     }
+    this.lastFrameMs = 0;
   }
 
   private updateCanvasBackingSize(): boolean {
@@ -416,10 +543,10 @@ export class LiquidRingEngine {
       this.canvas.clientWidth || Number.parseFloat(this.canvas.style.width) || 102;
     const cssH =
       this.canvas.clientHeight || Number.parseFloat(this.canvas.style.height) || 102;
-    // Supersample compact overlays (3x <= 140px -> 306px backing, 2x <= 180px) so curved
-    // specular ribbons and internal silk caustics stay razor-crisp with zero aliasing.
+    // Cap DPR at <= 2.0 (with 1.5x crispness floor only for compact <= 140px on 1x displays)
     const deviceDpr = window.devicePixelRatio || 1;
-    const dpr = cssW <= 140 ? 3 : cssW <= 180 ? 2 : Math.min(deviceDpr, 2);
+    const clampedDpr = Math.min(deviceDpr, 2);
+    const dpr = cssW <= 140 ? Math.max(1.5, clampedDpr) : clampedDpr;
     const nextW = Math.max(64, Math.round(cssW * dpr));
     const nextH = Math.max(64, Math.round(cssH * dpr));
 

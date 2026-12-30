@@ -54,8 +54,27 @@ pub struct PlatformCapabilitiesDto {
     pub default_clipboard_restore_delay_ms: u32,
 }
 
+/// Live formatting sandbox output returned by `preview_postproc`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PostProcPreviewDto {
+    pub raw: String,
+    pub formatted: String,
+    pub applied_commands: Vec<String>,
+}
+
+async fn run_blocking<T, F>(f: F) -> Result<T, AppError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, AppError> + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(f)
+        .await
+        .map_err(|e| AppError::Pipeline(format!("background command task failed: {e}")))?
+}
+
 // ============================================================================
-// 23 Canonical Tauri v2 Commands
+// 28 Canonical Tauri v2 Commands
 // ============================================================================
 
 /// 1. Attaches a targeted 60 Hz telemetry stream for the calling window (`overlay` or `studio`).
@@ -71,101 +90,126 @@ pub fn subscribe_telemetry(
 
 /// 2. Starts live microphone capture and streaming dictation.
 #[tauri::command]
-pub fn start_dictation(
+pub async fn start_dictation(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     source: Option<DictationSource>,
 ) -> Result<(), AppError> {
-    state.start_dictation(&app, source.unwrap_or(DictationSource::Studio))
+    let state = Arc::clone(&*state);
+    run_blocking(move || state.start_dictation(&app, source.unwrap_or(DictationSource::Studio)))
+        .await
 }
 
 /// 3. Gracefully stops capture, runs `SttSession::finish()`, and flushes pending commits.
 #[tauri::command]
-pub fn stop_dictation(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<(), AppError> {
-    state.stop_dictation(&app)
+pub async fn stop_dictation(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), AppError> {
+    let state = Arc::clone(&*state);
+    run_blocking(move || state.stop_dictation(&app)).await
 }
 
 /// 4. Aborts the active dictation session immediately without injecting tentative draft text.
 #[tauri::command]
-pub fn cancel_dictation(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<(), AppError> {
-    state.cancel_dictation(&app)
+pub async fn cancel_dictation(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), AppError> {
+    let state = Arc::clone(&*state);
+    run_blocking(move || state.cancel_dictation(&app)).await
 }
 
 /// 5. Returns active STT backend, model metadata, RAM estimate, and current pipeline state.
 #[tauri::command]
-pub fn get_engine_status(state: State<'_, Arc<AppState>>) -> EngineStatusDto {
-    state.engine_status()
+pub async fn get_engine_status(
+    state: State<'_, Arc<AppState>>,
+) -> Result<EngineStatusDto, AppError> {
+    let state = Arc::clone(&*state);
+    run_blocking(move || Ok(state.engine_status())).await
 }
 
 /// 6. Lists all discovered local `.tzf`/`.tzf.gz` model packs plus the built-in mock engine.
 #[tauri::command]
-pub fn list_models(state: State<'_, Arc<AppState>>) -> Result<Vec<ModelInfo>, AppError> {
-    state.list_models()
+pub async fn list_models(state: State<'_, Arc<AppState>>) -> Result<Vec<ModelInfo>, AppError> {
+    let state = Arc::clone(&*state);
+    run_blocking(move || state.list_models()).await
 }
 
 /// 7. Loads a local model pack by ID and hot-swaps it into `CorePipeline`.
 #[tauri::command]
-pub fn load_model(
+pub async fn load_model(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     model_id: String,
 ) -> Result<ModelInfo, AppError> {
-    state.load_model(&app, &model_id)
+    let state = Arc::clone(&*state);
+    run_blocking(move || state.load_model(&app, &model_id)).await
 }
 
 /// 8. Unloads any active TinyASR weights (releasing ~46 MB RAM) and reverts to lightweight mock.
 #[tauri::command]
-pub fn unload_model(
+pub async fn unload_model(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<ModelInfo, AppError> {
-    state.unload_model(&app)
+    let state = Arc::clone(&*state);
+    run_blocking(move || state.unload_model(&app)).await
 }
 
 /// 9. Validates and copies a local `.tzf`, `.tzf.gz`, or `silero_vad.onnx` file into the model directory.
 #[tauri::command]
-pub fn import_model(state: State<'_, Arc<AppState>>, path: String) -> Result<ModelInfo, AppError> {
-    let trimmed = path.trim();
+pub async fn import_model(
+    state: State<'_, Arc<AppState>>,
+    path: String,
+) -> Result<ModelInfo, AppError> {
+    let trimmed = path.trim().to_string();
     if trimmed.is_empty() {
         return Err(AppError::InvalidArgument("path must not be empty".into()));
     }
-    state.import_model(&PathBuf::from(trimmed))
+    let state = Arc::clone(&*state);
+    run_blocking(move || state.import_model(&PathBuf::from(trimmed))).await
 }
 
 /// 10. Lists available `cpal` audio capture input devices.
 #[tauri::command]
-pub fn list_audio_devices() -> Result<Vec<AudioDeviceInfo>, AppError> {
-    voice_core::list_input_devices().map_err(AppError::from)
+pub async fn list_audio_devices() -> Result<Vec<AudioDeviceInfo>, AppError> {
+    run_blocking(|| voice_core::list_input_devices().map_err(AppError::from)).await
 }
 
 /// 11. Selects the active `cpal` input device (`None` = OS system default).
 #[tauri::command]
-pub fn set_audio_device(
+pub async fn set_audio_device(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     device_id: Option<String>,
 ) -> Result<(), AppError> {
-    let was_mic_test = state.pipeline.is_mic_test_active();
-    state.apply_config_patch(
-        &app,
-        AppConfigPatch {
-            audio: Some(AudioSettingsPatch {
-                device_id: Some(device_id),
+    let state = Arc::clone(&*state);
+    run_blocking(move || {
+        let was_mic_test = state.pipeline.is_mic_test_active();
+        state.apply_config_patch(
+            &app,
+            AppConfigPatch {
+                audio: Some(AudioSettingsPatch {
+                    device_id: Some(device_id),
+                    ..Default::default()
+                }),
                 ..Default::default()
-            }),
-            ..Default::default()
-        },
-    )?;
-    if was_mic_test {
-        let _ = state.start_mic_test();
-    }
-    Ok(())
+            },
+        )?;
+        if was_mic_test {
+            let _ = state.start_mic_test();
+        }
+        Ok(())
+    })
+    .await
 }
 
 /// 12. Starts live 60 Hz mic DSP telemetry without waking STT inference.
 #[tauri::command]
-pub fn start_mic_test(state: State<'_, Arc<AppState>>) -> Result<(), AppError> {
-    state.start_mic_test()
+pub async fn start_mic_test(state: State<'_, Arc<AppState>>) -> Result<(), AppError> {
+    let state = Arc::clone(&*state);
+    run_blocking(move || state.start_mic_test()).await
 }
 
 /// 13. Stops live mic test capture.
@@ -181,73 +225,93 @@ pub fn get_config(state: State<'_, Arc<AppState>>) -> Result<AppConfig, AppError
     Ok(state.current_config())
 }
 
-/// 15. Applies a partial config patch, persists atomically, and broadcasts `vtot://config-updated`.
+/// 15. Applies a partial config patch, persists atomically, and broadcasts `btype://config-updated`.
 #[tauri::command]
-pub fn update_config(
+pub async fn update_config(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     patch: AppConfigPatch,
 ) -> Result<AppConfig, AppError> {
-    state.apply_config_patch(&app, patch)
+    let state = Arc::clone(&*state);
+    run_blocking(move || state.apply_config_patch(&app, patch)).await
 }
 
 /// 16. Reports OS, display server, active injector tier, Wayland portal status, and GPU settings.
 #[tauri::command]
-pub fn get_platform_capabilities() -> PlatformCapabilitiesDto {
-    probe_platform_capabilities()
+pub async fn get_platform_capabilities() -> PlatformCapabilitiesDto {
+    tauri::async_runtime::spawn_blocking(probe_platform_capabilities)
+        .await
+        .unwrap_or_else(|_| probe_platform_capabilities())
 }
 
 /// 17. Queries SQLite FTS5 transcript history with Persian/Arabic/digit folding.
 #[tauri::command]
-pub fn list_history(
+pub async fn list_history(
     state: State<'_, Arc<AppState>>,
     query: Option<HistoryQuery>,
 ) -> Result<Vec<HistoryItem>, AppError> {
-    state.history.list(&query.unwrap_or_default())
+    let state = Arc::clone(&*state);
+    run_blocking(move || state.history.list(&query.unwrap_or_default())).await
 }
 
 /// 18. Saves a transcript entry into SQLite FTS5 history.
 #[tauri::command]
-pub fn save_history_item(
+pub async fn save_history_item(
     state: State<'_, Arc<AppState>>,
     input: SaveHistoryItemInput,
 ) -> Result<HistoryItem, AppError> {
-    state.history.save_item(input)
+    let state = Arc::clone(&*state);
+    run_blocking(move || state.history.save_item(input)).await
 }
 
 /// 19. Soft-deletes a history record so the Studio undo toast can restore it.
 #[tauri::command]
-pub fn delete_history_item(state: State<'_, Arc<AppState>>, id: String) -> Result<(), AppError> {
-    let deleted = state.history.delete_item(&id)?;
-    if !deleted {
-        return Err(AppError::NotFound(format!("history item '{id}' not found")));
-    }
-    Ok(())
+pub async fn delete_history_item(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> Result<(), AppError> {
+    let state = Arc::clone(&*state);
+    run_blocking(move || {
+        let deleted = state.history.delete_item(&id)?;
+        if !deleted {
+            return Err(AppError::NotFound(format!("history item '{id}' not found")));
+        }
+        Ok(())
+    })
+    .await
 }
 
 /// 20. Restores a previously soft-deleted history record (undo toast).
 #[tauri::command]
-pub fn restore_history_item(
+pub async fn restore_history_item(
     state: State<'_, Arc<AppState>>,
     id: String,
 ) -> Result<HistoryItem, AppError> {
-    state
-        .history
-        .restore_item(&id)?
-        .ok_or_else(|| AppError::NotFound(format!("history item '{id}' not found")))
+    let state = Arc::clone(&*state);
+    run_blocking(move || {
+        state
+            .history
+            .restore_item(&id)?
+            .ok_or_else(|| AppError::NotFound(format!("history item '{id}' not found")))
+    })
+    .await
 }
 
 /// 21. Exports matching non-deleted transcript history as `.txt`, `.md`, or `.json` text.
 #[tauri::command]
-pub fn export_history(
+pub async fn export_history(
     state: State<'_, Arc<AppState>>,
     format: ExportFormat,
     query: Option<HistoryQuery>,
 ) -> Result<String, AppError> {
-    let exported = state
-        .history
-        .export(format, &query.unwrap_or_default(), None)?;
-    Ok(exported.content)
+    let state = Arc::clone(&*state);
+    run_blocking(move || {
+        let exported = state
+            .history
+            .export(format, &query.unwrap_or_default(), None)?;
+        Ok(exported.content)
+    })
+    .await
 }
 
 /// 22. Toggles overlay cursor-event pass-through for manual screen repositioning.
@@ -272,15 +336,45 @@ pub fn hide_overlay_window(
 
 /// 24. Permanently clears all transcripts from local SQLite history.
 #[tauri::command]
-pub fn clear_history(state: State<'_, Arc<AppState>>) -> Result<usize, AppError> {
-    state.history.clear_all()
+pub async fn clear_history(state: State<'_, Arc<AppState>>) -> Result<usize, AppError> {
+    let state = Arc::clone(&*state);
+    run_blocking(move || state.history.clear_all()).await
 }
 
 /// 25. Resets persistent user configuration back to factory defaults.
 #[tauri::command]
-pub fn reset_config(
+pub async fn reset_config(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<AppConfig, AppError> {
-    state.reset_config(&app)
+    let state = Arc::clone(&*state);
+    run_blocking(move || state.reset_config(&app)).await
+}
+
+/// 26. Evaluates `PersianPostProcessor` on sample or Studio text using an optional config override.
+#[tauri::command]
+pub fn preview_postproc(
+    state: State<'_, Arc<AppState>>,
+    text: String,
+    config: Option<voice_core::PostProcConfig>,
+) -> Result<PostProcPreviewDto, AppError> {
+    let cfg = config.unwrap_or_else(|| state.current_config().stt.to_postproc_config());
+    let result = voice_core::PersianPostProcessor::new(cfg).process_utterance(&text);
+    Ok(PostProcPreviewDto {
+        raw: result.raw,
+        formatted: result.formatted,
+        applied_commands: result.applied_commands,
+    })
+}
+
+/// 27. Returns whether native user-level Launch-at-Login autostart is currently enabled.
+#[tauri::command]
+pub async fn get_autostart_enabled() -> Result<bool, AppError> {
+    run_blocking(|| Ok(crate::autostart::is_enabled())).await
+}
+
+/// 28. Enables or disables native user-level Launch-at-Login autostart without admin privileges.
+#[tauri::command]
+pub async fn set_autostart_enabled(enabled: bool) -> Result<bool, AppError> {
+    run_blocking(move || crate::autostart::set_enabled(enabled)).await
 }

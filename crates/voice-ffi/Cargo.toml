@@ -10,6 +10,7 @@ description = "UniFFI mobile-ready FFI boundary exposing voice-core for future A
 crate-type = ["lib", "cdylib", "staticlib"]
 
 [dependencies]
+crossbeam-channel.workspace = true
 thiserror.workspace = true
 uniffi.workspace = true
 voice-core = { path = "../voice-core", default-features = false, features = ["rnnoise"] }

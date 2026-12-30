@@ -40,6 +40,10 @@ export type DigitPolicy =
   | 'persian_digits'
   | 'ascii_digits';
 
+export type WritingStyle = 'standard' | 'formal' | 'casual' | 'code';
+
+export type DecodeProfile = 'fastest' | 'balanced' | 'highest_accuracy';
+
 export type LanguageMode = 'fa' | 'en' | 'auto';
 
 export type UiLanguage = 'en' | 'fa';
@@ -53,6 +57,28 @@ export type HistoryExportFormat = 'txt' | 'md' | 'json';
 export interface CustomReplacement {
   from: string;
   to: string;
+}
+
+export interface PostProcConfig {
+  writingStyle: WritingStyle;
+  zwnjEnabled: boolean;
+  zwnjAstAfterHe: boolean;
+  persianCompoundsEnabled: boolean;
+  persianPunctuationEnabled: boolean;
+  digitPolicy: DigitPolicy;
+  autoCapitalizeEnabled: boolean;
+  englishContractionsEnabled: boolean;
+  techVocabularyEnabled: boolean;
+  autoEndPunctuation: boolean;
+  removeFillerWords: boolean;
+  voiceCommandsEnabled: boolean;
+  customReplacements: CustomReplacement[];
+}
+
+export interface PostProcPreviewResult {
+  raw: string;
+  formatted: string;
+  appliedCommands: string[];
 }
 
 export interface AudioTelemetry {
@@ -100,9 +126,18 @@ export interface SttConfig {
   activeModelId: string;
   languageMode: LanguageMode;
   threads: number;
+  decodeProfile: DecodeProfile;
+  writingStyle: WritingStyle;
   zwnjEnabled: boolean;
   zwnjAstAfterHe: boolean;
+  persianCompoundsEnabled: boolean;
+  persianPunctuationEnabled: boolean;
   digitPolicy: DigitPolicy;
+  autoCapitalizeEnabled: boolean;
+  englishContractionsEnabled: boolean;
+  techVocabularyEnabled: boolean;
+  autoEndPunctuation: boolean;
+  removeFillerWords: boolean;
   voiceCommandsEnabled: boolean;
   customReplacements: CustomReplacement[];
 }
@@ -275,9 +310,18 @@ export const DEFAULT_APP_CONFIG: AppConfig = {
     activeModelId: 'tinyasr-fa-tzf7',
     languageMode: 'fa',
     threads: 0,
+    decodeProfile: 'fastest',
+    writingStyle: 'standard',
     zwnjEnabled: true,
     zwnjAstAfterHe: true,
+    persianCompoundsEnabled: true,
+    persianPunctuationEnabled: true,
     digitPolicy: 'preserve_model',
+    autoCapitalizeEnabled: true,
+    englishContractionsEnabled: true,
+    techVocabularyEnabled: true,
+    autoEndPunctuation: false,
+    removeFillerWords: false,
     voiceCommandsEnabled: true,
     customReplacements: [],
   },

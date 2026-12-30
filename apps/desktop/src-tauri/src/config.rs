@@ -5,7 +5,8 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use voice_core::{
-    AudioConfig, CommitGranularity, CustomReplacement, DictationMode, DigitPolicy, PostProcConfig,
+    AudioConfig, CommitGranularity, CustomReplacement, DecodeProfile, DictationMode, DigitPolicy,
+    PostProcConfig, WritingStyle,
 };
 
 pub const CONFIG_SCHEMA_VERSION: u32 = 2;
@@ -112,9 +113,18 @@ pub struct SttSettings {
     pub active_model_id: String,
     pub language_mode: String,
     pub threads: u32,
+    pub writing_style: WritingStyle,
+    pub decode_profile: DecodeProfile,
     pub zwnj_enabled: bool,
     pub zwnj_ast_after_he: bool,
+    pub persian_compounds_enabled: bool,
+    pub persian_punctuation_enabled: bool,
     pub digit_policy: DigitPolicy,
+    pub auto_capitalize_enabled: bool,
+    pub english_contractions_enabled: bool,
+    pub tech_vocabulary_enabled: bool,
+    pub auto_end_punctuation: bool,
+    pub remove_filler_words: bool,
     pub voice_commands_enabled: bool,
     pub custom_replacements: Vec<CustomReplacement>,
 }
@@ -125,9 +135,18 @@ impl Default for SttSettings {
             active_model_id: "tinyasr-fa-tzf7".to_string(),
             language_mode: "fa".to_string(),
             threads: 0,
+            writing_style: WritingStyle::Standard,
+            decode_profile: DecodeProfile::Fastest,
             zwnj_enabled: true,
             zwnj_ast_after_he: true,
+            persian_compounds_enabled: true,
+            persian_punctuation_enabled: true,
             digit_policy: DigitPolicy::PreserveModel,
+            auto_capitalize_enabled: true,
+            english_contractions_enabled: true,
+            tech_vocabulary_enabled: true,
+            auto_end_punctuation: false,
+            remove_filler_words: false,
             voice_commands_enabled: true,
             custom_replacements: Vec::new(),
         }
@@ -137,9 +156,17 @@ impl Default for SttSettings {
 impl SttSettings {
     pub fn to_postproc_config(&self) -> PostProcConfig {
         PostProcConfig {
+            writing_style: self.writing_style,
             zwnj_enabled: self.zwnj_enabled,
             zwnj_ast_after_he: self.zwnj_ast_after_he,
+            persian_compounds_enabled: self.persian_compounds_enabled,
+            persian_punctuation_enabled: self.persian_punctuation_enabled,
             digit_policy: self.digit_policy,
+            auto_capitalize_enabled: self.auto_capitalize_enabled,
+            english_contractions_enabled: self.english_contractions_enabled,
+            tech_vocabulary_enabled: self.tech_vocabulary_enabled,
+            auto_end_punctuation: self.auto_end_punctuation,
+            remove_filler_words: self.remove_filler_words,
             voice_commands_enabled: self.voice_commands_enabled,
             custom_replacements: self.custom_replacements.clone(),
         }
@@ -346,7 +373,9 @@ impl AppConfig {
             self.audio.auto_stop_silence_ms = self.audio.auto_stop_silence_ms.clamp(1000, 30_000);
         }
         self.stt.threads = self.stt.threads.min(8);
-        self.stt.custom_replacements.retain(|r| !r.from.trim().is_empty());
+        self.stt
+            .custom_replacements
+            .retain(|r| !r.from.trim().is_empty());
         self.stt.custom_replacements.truncate(200);
         self.overlay.opacity = self.overlay.opacity.clamp(0.35, 1.0);
         self.overlay.reactivity = self.overlay.reactivity.clamp(0.25, 2.0);
@@ -393,14 +422,41 @@ impl AppConfig {
             if let Some(v) = s.threads {
                 self.stt.threads = v;
             }
+            if let Some(v) = s.writing_style {
+                self.stt.writing_style = v;
+            }
+            if let Some(v) = s.decode_profile {
+                self.stt.decode_profile = v;
+            }
             if let Some(v) = s.zwnj_enabled {
                 self.stt.zwnj_enabled = v;
             }
             if let Some(v) = s.zwnj_ast_after_he {
                 self.stt.zwnj_ast_after_he = v;
             }
+            if let Some(v) = s.persian_compounds_enabled {
+                self.stt.persian_compounds_enabled = v;
+            }
+            if let Some(v) = s.persian_punctuation_enabled {
+                self.stt.persian_punctuation_enabled = v;
+            }
             if let Some(v) = s.digit_policy {
                 self.stt.digit_policy = v;
+            }
+            if let Some(v) = s.auto_capitalize_enabled {
+                self.stt.auto_capitalize_enabled = v;
+            }
+            if let Some(v) = s.english_contractions_enabled {
+                self.stt.english_contractions_enabled = v;
+            }
+            if let Some(v) = s.tech_vocabulary_enabled {
+                self.stt.tech_vocabulary_enabled = v;
+            }
+            if let Some(v) = s.auto_end_punctuation {
+                self.stt.auto_end_punctuation = v;
+            }
+            if let Some(v) = s.remove_filler_words {
+                self.stt.remove_filler_words = v;
             }
             if let Some(v) = s.voice_commands_enabled {
                 self.stt.voice_commands_enabled = v;
@@ -525,9 +581,18 @@ pub struct SttSettingsPatch {
     pub active_model_id: Option<String>,
     pub language_mode: Option<String>,
     pub threads: Option<u32>,
+    pub writing_style: Option<WritingStyle>,
+    pub decode_profile: Option<DecodeProfile>,
     pub zwnj_enabled: Option<bool>,
     pub zwnj_ast_after_he: Option<bool>,
+    pub persian_compounds_enabled: Option<bool>,
+    pub persian_punctuation_enabled: Option<bool>,
     pub digit_policy: Option<DigitPolicy>,
+    pub auto_capitalize_enabled: Option<bool>,
+    pub english_contractions_enabled: Option<bool>,
+    pub tech_vocabulary_enabled: Option<bool>,
+    pub auto_end_punctuation: Option<bool>,
+    pub remove_filler_words: Option<bool>,
     pub voice_commands_enabled: Option<bool>,
     pub custom_replacements: Option<Vec<CustomReplacement>>,
 }
@@ -783,5 +848,101 @@ mod tests {
             let min_height_pad = if show_caption { 110.0 } else { 20.0 };
             assert!(actual.1 >= ring_px + min_height_pad);
         }
+    }
+
+    #[test]
+    fn v2_config_without_new_typography_keys_loads_defaults_and_patches() {
+        let dir =
+            std::env::temp_dir().join(format!("btype-v2-compat-test-{}", uuid::Uuid::now_v7()));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("config.json");
+
+        // Legacy v1.0.0 v2 config.json lacking all new writing style / typography / decode keys
+        fs::write(
+            &path,
+            r#"{
+                "version": 2,
+                "stt": {
+                    "activeModelId": "tinyasr-fa-tzf7",
+                    "languageMode": "auto",
+                    "threads": 4,
+                    "zwnjEnabled": true,
+                    "zwnjAstAfterHe": false,
+                    "digitPolicy": "persian_digits",
+                    "voiceCommandsEnabled": true,
+                    "customReplacements": [{ "from": "vtot", "to": "Btype" }]
+                }
+            }"#,
+        )
+        .expect("write legacy v2 config");
+
+        let mut cfg = load_config_from(&path).expect("load legacy v2 config");
+        // Existing preferences are preserved
+        assert_eq!(cfg.stt.language_mode, "auto");
+        assert_eq!(cfg.stt.threads, 4);
+        assert!(!cfg.stt.zwnj_ast_after_he);
+        assert_eq!(cfg.stt.digit_policy, DigitPolicy::PersianDigits);
+        assert_eq!(cfg.stt.custom_replacements.len(), 1);
+
+        // New fields receive safe defaults
+        assert_eq!(cfg.stt.writing_style, WritingStyle::Standard);
+        assert_eq!(cfg.stt.decode_profile, DecodeProfile::Fastest);
+        assert!(cfg.stt.persian_compounds_enabled);
+        assert!(cfg.stt.persian_punctuation_enabled);
+        assert!(cfg.stt.auto_capitalize_enabled);
+        assert!(cfg.stt.english_contractions_enabled);
+        assert!(cfg.stt.tech_vocabulary_enabled);
+        assert!(!cfg.stt.auto_end_punctuation);
+        assert!(!cfg.stt.remove_filler_words);
+
+        // Round-trip every new field through JSON `apply_patch` and `to_postproc_config()`
+        let patch: AppConfigPatch = serde_json::from_str(
+            r#"{
+                "stt": {
+                    "writingStyle": "formal",
+                    "decodeProfile": "highest_accuracy",
+                    "persianCompoundsEnabled": false,
+                    "persianPunctuationEnabled": false,
+                    "autoCapitalizeEnabled": false,
+                    "englishContractionsEnabled": false,
+                    "techVocabularyEnabled": false,
+                    "autoEndPunctuation": true,
+                    "removeFillerWords": true
+                }
+            }"#,
+        )
+        .expect("parse stt patch");
+        cfg.apply_patch(patch);
+
+        assert_eq!(cfg.stt.writing_style, WritingStyle::Formal);
+        assert_eq!(cfg.stt.decode_profile, DecodeProfile::HighestAccuracy);
+        assert!(!cfg.stt.persian_compounds_enabled);
+        assert!(!cfg.stt.persian_punctuation_enabled);
+        assert!(!cfg.stt.auto_capitalize_enabled);
+        assert!(!cfg.stt.english_contractions_enabled);
+        assert!(!cfg.stt.tech_vocabulary_enabled);
+        assert!(cfg.stt.auto_end_punctuation);
+        assert!(cfg.stt.remove_filler_words);
+
+        let pp = cfg.stt.to_postproc_config();
+        assert_eq!(pp.writing_style, WritingStyle::Formal);
+        assert!(pp.zwnj_enabled);
+        assert!(!pp.zwnj_ast_after_he);
+        assert!(!pp.persian_compounds_enabled);
+        assert!(!pp.persian_punctuation_enabled);
+        assert_eq!(pp.digit_policy, DigitPolicy::PersianDigits);
+        assert!(!pp.auto_capitalize_enabled);
+        assert!(!pp.english_contractions_enabled);
+        assert!(!pp.tech_vocabulary_enabled);
+        assert!(pp.auto_end_punctuation);
+        assert!(pp.remove_filler_words);
+        assert!(pp.voice_commands_enabled);
+        assert_eq!(pp.custom_replacements.len(), 1);
+
+        save_config_to(&path, &cfg).expect("save patched config");
+        let reloaded = load_config_from(&path).expect("reload patched config");
+        assert_eq!(reloaded, cfg);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -31,15 +31,20 @@ import type {
   HistoryItem,
   HistoryLanguage,
   InjectionMode,
+  PipelineState,
   UiLanguage,
 } from '../../shared/types';
 import type { StudioToast } from '../StudioApp';
 
 export interface HistoryViewProps {
+  pipelineState: PipelineState;
   strings: StudioStrings;
   uiLanguage: UiLanguage;
   onPushToast: (toast: Omit<StudioToast, 'id'>, durationMs?: number) => string;
 }
+
+const HISTORY_PAGE_SIZE = 200;
+const PREVIEW_MAX_CHARS = 160;
 
 type LanguageFilter = 'all' | HistoryLanguage;
 type DateBucket = 'today' | 'yesterday' | 'earlier';
@@ -48,14 +53,11 @@ type VirtualRow =
   | { kind: 'header'; key: string; bucket: DateBucket; count: number }
   | { kind: 'item'; key: string; item: HistoryItem };
 
-function classifyDateBucket(createdAtMs: number): DateBucket {
-  const now = new Date();
-  const startOfToday = new Date(
-    now.getFullYear(),
-    now.getMonth(),
-    now.getDate(),
-  ).getTime();
-  const startOfYesterday = startOfToday - 86_400_000;
+function classifyDateBucket(
+  createdAtMs: number,
+  startOfToday: number,
+  startOfYesterday: number,
+): DateBucket {
   if (createdAtMs >= startOfToday) return 'today';
   if (createdAtMs >= startOfYesterday) return 'yesterday';
   return 'earlier';
@@ -78,6 +80,7 @@ function triggerTextDownload(
 }
 
 export function HistoryView({
+  pipelineState,
   strings,
   uiLanguage,
   onPushToast,
@@ -87,6 +90,8 @@ export function HistoryView({
   const [langFilter, setLangFilter] = useState<LanguageFilter>('all');
   const [items, setItems] = useState<HistoryItem[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [hasMore, setHasMore] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [exportOpen, setExportOpen] = useState(false);
@@ -94,11 +99,24 @@ export function HistoryView({
 
   const listParentRef = useRef<HTMLDivElement | null>(null);
   const exportMenuRef = useRef<HTMLDivElement | null>(null);
+  const fetchSeqRef = useRef<number>(0);
+  const copiedTimerRef = useRef<number | null>(null);
+  const prevPipelineStateRef = useRef<PipelineState>(pipelineState);
+  const loadingMoreRef = useRef<boolean>(false);
 
   useEffect(() => {
     const id = window.setTimeout(() => setDebouncedQuery(searchInput), 80);
     return () => window.clearTimeout(id);
   }, [searchInput]);
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+        copiedTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!exportOpen) return;
@@ -122,36 +140,112 @@ export function HistoryView({
   }, [exportOpen]);
 
   const fetchItems = useCallback(async () => {
+    const seq = ++fetchSeqRef.current;
+    loadingMoreRef.current = false;
     setLoading(true);
+    setLoadingMore(false);
     try {
       const result = await listHistory({
         query: debouncedQuery.trim() || undefined,
         language: langFilter,
-        limit: 10_000,
+        limit: HISTORY_PAGE_SIZE,
+        offset: 0,
       });
+      if (seq !== fetchSeqRef.current) return;
       setItems(result);
+      setHasMore(result.length >= HISTORY_PAGE_SIZE);
     } catch (err) {
+      if (seq !== fetchSeqRef.current) return;
       onPushToast({
         tone: 'warning',
         message: err instanceof Error ? err.message : 'Failed to load history',
       });
     } finally {
-      setLoading(false);
+      if (seq === fetchSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [debouncedQuery, langFilter, onPushToast]);
+
+  const fetchMoreItems = useCallback(async () => {
+    if (!hasMore || loadingMoreRef.current || loading) return;
+    const seq = fetchSeqRef.current;
+    loadingMoreRef.current = true;
+    setLoadingMore(true);
+    try {
+      const result = await listHistory({
+        query: debouncedQuery.trim() || undefined,
+        language: langFilter,
+        limit: HISTORY_PAGE_SIZE,
+        offset: items.length,
+      });
+      if (seq !== fetchSeqRef.current) return;
+      setHasMore(result.length >= HISTORY_PAGE_SIZE);
+      if (result.length > 0) {
+        setItems((prev) => {
+          const seen = new Set(prev.map((x) => x.id));
+          const merged = [...prev];
+          for (const item of result) {
+            if (!seen.has(item.id)) {
+              seen.add(item.id);
+              merged.push(item);
+            }
+          }
+          return merged;
+        });
+      }
+    } catch {
+      // Ignore transient pagination errors
+    } finally {
+      if (seq === fetchSeqRef.current) {
+        loadingMoreRef.current = false;
+        setLoadingMore(false);
+      }
+    }
+  }, [debouncedQuery, hasMore, items.length, langFilter, loading]);
 
   useEffect(() => {
     void fetchItems();
   }, [fetchItems]);
 
+  // Refresh history cleanly when a dictation session completes
+  useEffect(() => {
+    const prev = prevPipelineStateRef.current;
+    prevPipelineStateRef.current = pipelineState;
+    if (
+      (prev === 'listening' || prev === 'speaking' || prev === 'processing') &&
+      pipelineState === 'idle'
+    ) {
+      void fetchItems();
+    }
+  }, [pipelineState, fetchItems]);
+
+  const handleListScroll = useCallback(() => {
+    const el = listParentRef.current;
+    if (!el || !hasMore || loadingMoreRef.current || loading) return;
+    if (el.scrollHeight - el.scrollTop - el.clientHeight < 300) {
+      void fetchMoreItems();
+    }
+  }, [fetchMoreItems, hasMore, loading]);
+
   const rows = useMemo<VirtualRow[]>(() => {
+    const now = new Date();
+    const startOfToday = new Date(
+      now.getFullYear(),
+      now.getMonth(),
+      now.getDate(),
+    ).getTime();
+    const startOfYesterday = startOfToday - 86_400_000;
+
     const buckets: Record<DateBucket, HistoryItem[]> = {
       today: [],
       yesterday: [],
       earlier: [],
     };
     for (const item of items) {
-      buckets[classifyDateBucket(item.createdAtMs)].push(item);
+      buckets[
+        classifyDateBucket(item.createdAtMs, startOfToday, startOfYesterday)
+      ].push(item);
     }
     const flat: VirtualRow[] = [];
     (['today', 'yesterday', 'earlier'] as const).forEach((bucket) => {
@@ -173,6 +267,7 @@ export function HistoryView({
   const virtualizer = useVirtualizer({
     count: rows.length,
     getScrollElement: () => listParentRef.current,
+    getItemKey: (index) => rows[index]?.key ?? index,
     estimateSize: (index) => (rows[index]?.kind === 'header' ? 36 : 82),
     overscan: 8,
   });
@@ -186,7 +281,11 @@ export function HistoryView({
     try {
       await navigator.clipboard.writeText(item.formattedText);
       setCopiedId(item.id);
-      window.setTimeout(() => {
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
+      copiedTimerRef.current = window.setTimeout(() => {
+        copiedTimerRef.current = null;
         setCopiedId((cur) => (cur === item.id ? null : cur));
       }, 1500);
     } catch {
@@ -388,7 +487,11 @@ export function HistoryView({
 
       {/* Flat Hairline-Divided Split: Virtualized List + Detail Inspector */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
-        <div ref={listParentRef} className="flex-1 overflow-y-auto px-6 py-2">
+        <div
+          ref={listParentRef}
+          onScroll={handleListScroll}
+          className="flex-1 overflow-y-auto px-6 py-2"
+        >
           {loading && items.length === 0 ? (
             <div className="flex h-44 items-center justify-center text-[13px] text-fg-muted">
               {strings.history.loading}
@@ -434,7 +537,11 @@ export function HistoryView({
                 }
 
                 const { item } = row;
-                const dir = detectDirection(item.formattedText, item.language);
+                const previewText =
+                  item.formattedText.length > PREVIEW_MAX_CHARS
+                    ? item.formattedText.slice(0, PREVIEW_MAX_CHARS)
+                    : item.formattedText;
+                const dir = detectDirection(previewText, item.language);
                 const isSelected = selectedId === item.id;
                 const isCopied = copiedId === item.id;
 
@@ -482,7 +589,7 @@ export function HistoryView({
                           uiLanguage === 'fa' ? 'text-right' : 'text-left',
                         )}
                       >
-                        {splitBidiRuns(item.formattedText, dir).map(
+                        {splitBidiRuns(previewText, dir).map(
                           (run, idx) =>
                             run.isolate ? (
                               <bdi key={idx} dir={run.dir}>
@@ -546,6 +653,11 @@ export function HistoryView({
               })}
             </div>
           )}
+          {loadingMore ? (
+            <div className="flex items-center justify-center py-3 text-[12px] text-fg-muted">
+              {strings.history.loading}
+            </div>
+          ) : null}
         </div>
 
         {/* Clean Hairline-Separated Detail Inspector (Zero Nested Cards) */}

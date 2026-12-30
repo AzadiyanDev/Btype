@@ -229,7 +229,86 @@ enum WorkerCmd {
     BeginDictation,
     Inject(InjectionRequest),
     EndDictation,
+    CancelDictation,
     Shutdown,
+}
+
+/// Pre-warms platform injector helpers on Thread 4 startup (zero word-1 cold-start stall).
+pub fn warmup() {
+    #[cfg(target_os = "linux")]
+    linux_ibus::warmup();
+}
+
+fn begin_platform_session() {
+    #[cfg(target_os = "linux")]
+    {
+        linux_ibus::begin_session();
+        match detect_display_server() {
+            DisplayServer::Wayland => linux_wayland::begin_session(),
+            DisplayServer::X11 => linux_x11::begin_session(),
+            _ => {}
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::begin_session();
+    }
+}
+
+fn end_platform_session() -> Option<InjectionNotice> {
+    #[cfg(target_os = "linux")]
+    {
+        linux_ibus::end_session();
+        match detect_display_server() {
+            DisplayServer::Wayland => linux_wayland::end_session(),
+            DisplayServer::X11 => {
+                linux_x11::end_session();
+                None
+            }
+            _ => None,
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::end_session();
+        None
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        None
+    }
+}
+
+fn cancel_platform_session() {
+    #[cfg(target_os = "linux")]
+    {
+        linux_ibus::end_session();
+        match detect_display_server() {
+            DisplayServer::Wayland => linux_wayland::cancel_session(),
+            DisplayServer::X11 => linux_x11::end_session(),
+            _ => {}
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::end_session();
+    }
+}
+
+fn shutdown_platform_session() {
+    #[cfg(target_os = "linux")]
+    {
+        match detect_display_server() {
+            DisplayServer::Wayland => linux_wayland::cancel_session(),
+            DisplayServer::X11 => linux_x11::end_session(),
+            _ => {}
+        }
+        linux_ibus::shutdown();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::end_session();
+    }
 }
 
 /// Dedicated Thread 4 sequential actor guaranteeing streaming deltas never race or corrupt the clipboard.
@@ -240,40 +319,100 @@ pub struct InjectorWorker {
 
 impl InjectorWorker {
     pub fn spawn(on_notice: NoticeCallback) -> Self {
-        Self::spawn_with_handler(execute_injection, on_notice)
+        Self::spawn_inner(execute_injection, on_notice, true)
     }
 
+    #[cfg(test)]
     fn spawn_with_handler<F>(handler: F, on_notice: NoticeCallback) -> Self
     where
         F: Fn(&InjectionRequest) -> Option<InjectionNotice> + Send + 'static,
     {
-        let (tx, rx) = bounded::<WorkerCmd>(128);
+        Self::spawn_inner(handler, on_notice, false)
+    }
+
+    fn spawn_inner<F>(handler: F, on_notice: NoticeCallback, platform_hooks: bool) -> Self
+    where
+        F: Fn(&InjectionRequest) -> Option<InjectionNotice> + Send + 'static,
+    {
+        let (tx, rx) = bounded::<WorkerCmd>(256);
         let handle = thread::Builder::new()
             .name("vtot-injector-worker".into())
             .spawn(move || {
+                if platform_hooks {
+                    warmup();
+                }
+
                 let mut binary_reported = false;
-                while let Ok(cmd) = rx.recv() {
+                let mut peeked: Option<WorkerCmd> = None;
+
+                let emit_notice = |notice: InjectionNotice, reported: &mut bool| {
+                    if notice.kind == InjectionNoticeKind::ClipboardPreservedBinary {
+                        if *reported {
+                            return;
+                        }
+                        *reported = true;
+                    }
+                    on_notice(notice);
+                };
+
+                loop {
+                    let cmd = match peeked.take() {
+                        Some(c) => c,
+                        None => match rx.recv() {
+                            Ok(c) => c,
+                            Err(_) => break,
+                        },
+                    };
+
                     match cmd {
-                        WorkerCmd::BeginDictation => binary_reported = false,
-                        WorkerCmd::Inject(req) => {
-                            // Always retry injection: the user may have changed the clipboard.
-                            if let Some(notice) = handler(&req) {
-                                if notice.kind == InjectionNoticeKind::ClipboardPreservedBinary {
-                                    if binary_reported {
-                                        continue;
+                        WorkerCmd::BeginDictation => {
+                            binary_reported = false;
+                            if platform_hooks {
+                                begin_platform_session();
+                            }
+                        }
+                        WorkerCmd::Inject(mut req) => {
+                            // Coalesce consecutive immediately-queued compatible deltas into one
+                            // atomic injection, preserving any non-matching or control command.
+                            loop {
+                                match rx.try_recv() {
+                                    Ok(WorkerCmd::Inject(next))
+                                        if next.mode == req.mode
+                                            && next.force_terminal_paste
+                                                == req.force_terminal_paste =>
+                                    {
+                                        req.text.push_str(&next.text);
+                                        req.clipboard_restore_delay_ms =
+                                            next.clipboard_restore_delay_ms;
                                     }
-                                    binary_reported = true;
+                                    Ok(other) => {
+                                        peeked = Some(other);
+                                        break;
+                                    }
+                                    Err(_) => break,
                                 }
-                                on_notice(notice);
+                            }
+
+                            if let Some(notice) = handler(&req) {
+                                emit_notice(notice, &mut binary_reported);
                             }
                         }
                         WorkerCmd::EndDictation => {
-                            #[cfg(target_os = "linux")]
-                            linux_ibus::end_session();
+                            if platform_hooks {
+                                if let Some(notice) = end_platform_session() {
+                                    emit_notice(notice, &mut binary_reported);
+                                }
+                            }
+                        }
+                        WorkerCmd::CancelDictation => {
+                            if platform_hooks {
+                                cancel_platform_session();
+                            }
                         }
                         WorkerCmd::Shutdown => {
-                            #[cfg(target_os = "linux")]
-                            linux_ibus::shutdown();
+                            if platform_hooks {
+                                shutdown_platform_session();
+                            }
                             break;
                         }
                     }
@@ -287,14 +426,20 @@ impl InjectorWorker {
         }
     }
 
-    /// Serialize the notice reset behind any pending deltas from the previous session.
+    /// Serializes session startup, IBus pre-warming, and notice reset behind any prior deltas.
     pub fn begin_dictation(&self) {
-        let _ = self.tx.try_send(WorkerCmd::BeginDictation);
+        let _ = self.tx.send(WorkerCmd::BeginDictation);
     }
 
-    /// Restores any transient input-method engine strictly after all queued deltas finish.
+    /// Restores transient IBus/clipboard state and flushes any deferred PTT paste strictly after
+    /// all queued deltas finish (never silently dropped).
     pub fn end_dictation(&self) {
-        let _ = self.tx.try_send(WorkerCmd::EndDictation);
+        let _ = self.tx.send(WorkerCmd::EndDictation);
+    }
+
+    /// Discards any deferred PTT paste and restores transient IBus/clipboard state on cancel.
+    pub fn cancel_dictation(&self) {
+        let _ = self.tx.send(WorkerCmd::CancelDictation);
     }
 
     /// Enqueues a text delta for sequential OS injection.
@@ -410,14 +555,17 @@ mod tests {
     fn binary_warning_is_once_per_session_without_suppressing_other_notices() {
         use InjectionNoticeKind::{ClipboardPreservedBinary, WaylandClipboardOnly};
         let (tx, rx) = crossbeam_channel::unbounded();
+        let (ack_tx, ack_rx) = crossbeam_channel::unbounded();
         let worker = InjectorWorker::spawn_with_handler(
-            |req| {
+            move |req| {
+                let kind = if req.text == "image" {
+                    ClipboardPreservedBinary
+                } else {
+                    WaylandClipboardOnly
+                };
+                let _ = ack_tx.send(());
                 Some(InjectionNotice {
-                    kind: if req.text == "image" {
-                        ClipboardPreservedBinary
-                    } else {
-                        WaylandClipboardOnly
-                    },
+                    kind,
                     message: String::new(),
                 })
             },
@@ -432,6 +580,7 @@ mod tests {
                     force_terminal_paste: false,
                     clipboard_restore_delay_ms: None,
                 });
+                ack_rx.recv().unwrap();
             }
         }
         worker.shutdown();
@@ -450,10 +599,12 @@ mod tests {
     fn injector_worker_preserves_strict_fifo_order() {
         let log = Arc::new(Mutex::new(Vec::<String>::new()));
         let log_clone = Arc::clone(&log);
+        let (ack_tx, ack_rx) = crossbeam_channel::unbounded();
 
         let worker = InjectorWorker::spawn_with_handler(
             move |req| {
                 log_clone.lock().unwrap().push(req.text.clone());
+                let _ = ack_tx.send(());
                 None
             },
             Arc::new(|_| {}),
@@ -466,6 +617,7 @@ mod tests {
                 force_terminal_paste: false,
                 clipboard_restore_delay_ms: None,
             });
+            ack_rx.recv().unwrap();
         }
         // OverlayOnly must be skipped
         worker.enqueue(InjectionRequest {
@@ -478,5 +630,54 @@ mod tests {
         worker.shutdown();
         let captured = log.lock().unwrap().clone();
         assert_eq!(captured, vec!["سلام", "من", "می‌خواهم", "WebGL2"]);
+    }
+
+    #[test]
+    fn injector_worker_coalesces_backlogged_compatible_deltas() {
+        let log = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log_clone = Arc::clone(&log);
+        let (started_tx, started_rx) = crossbeam_channel::bounded(1);
+        let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+
+        let worker = InjectorWorker::spawn_with_handler(
+            move |req| {
+                if req.text == "first " {
+                    let _ = started_tx.send(());
+                    let _ = release_rx.recv();
+                }
+                log_clone.lock().unwrap().push(req.text.clone());
+                None
+            },
+            Arc::new(|_| {}),
+        );
+
+        worker.enqueue(InjectionRequest {
+            text: "first ".into(),
+            mode: InjectionMode::AutoType,
+            force_terminal_paste: false,
+            clipboard_restore_delay_ms: None,
+        });
+        started_rx.recv().unwrap();
+
+        for part in ["سلام ", "دنیا ", "خوبی"] {
+            worker.enqueue(InjectionRequest {
+                text: part.into(),
+                mode: InjectionMode::AutoType,
+                force_terminal_paste: false,
+                clipboard_restore_delay_ms: None,
+            });
+        }
+        worker.enqueue(InjectionRequest {
+            text: "separate".into(),
+            mode: InjectionMode::ClipboardSafe,
+            force_terminal_paste: false,
+            clipboard_restore_delay_ms: None,
+        });
+        worker.end_dictation();
+        release_tx.send(()).unwrap();
+        worker.shutdown();
+
+        let captured = log.lock().unwrap().clone();
+        assert_eq!(captured, vec!["first ", "سلام دنیا خوبی", "separate"]);
     }
 }

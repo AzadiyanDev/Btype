@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use voice_core::{
     inspect_tzf_header, MockSttEngine, ModelInfo, SttEngine, TinyAsrEngine, TinyAsrLoadConfig,
     TzfHeaderInfo,
@@ -25,6 +25,7 @@ pub struct ModelManager {
     active_model_id: String,
     active_backend: String,
     active_ram_mb: u32,
+    cached_models: Mutex<Option<Vec<ModelInfo>>>,
 }
 
 impl ModelManager {
@@ -72,6 +73,7 @@ impl ModelManager {
             active_model_id: MOCK_MODEL_ID.to_string(),
             active_backend: "mock".to_string(),
             active_ram_mb: 1,
+            cached_models: Mutex::new(None),
         }
     }
 
@@ -109,8 +111,28 @@ impl ModelManager {
         self.vad_path().exists()
     }
 
+    /// Clears the cached model inventory so the next `list_models()` rescans disk packs.
+    pub fn invalidate_cache(&self) {
+        if let Ok(mut guard) = self.cached_models.lock() {
+            *guard = None;
+        }
+    }
+
+    /// Forces a fresh filesystem scan of installed & bundled TinyASR model packs.
+    pub fn refresh_models(&self) -> Vec<ModelInfo> {
+        self.invalidate_cache();
+        self.list_models()
+    }
+
     /// Discovers installed & bundled TinyASR model packs across all search dirs plus the mock engine.
+    /// Results are cached in memory until invalidated on load/unload/import or explicit refresh.
     pub fn list_models(&self) -> Vec<ModelInfo> {
+        if let Ok(guard) = self.cached_models.lock() {
+            if let Some(cached) = guard.as_ref() {
+                return cached.clone();
+            }
+        }
+
         let mut models = Vec::new();
         let mut seen_ids = HashSet::new();
 
@@ -135,6 +157,9 @@ impl ModelManager {
         }
 
         models.push(self.mock_model_info());
+        if let Ok(mut guard) = self.cached_models.lock() {
+            *guard = Some(models.clone());
+        }
         models
     }
 
@@ -230,6 +255,7 @@ impl ModelManager {
         self.active_model_id = MOCK_MODEL_ID.to_string();
         self.active_backend = "mock".to_string();
         self.active_ram_mb = 1;
+        self.invalidate_cache();
         Arc::new(MockSttEngine::new_persian_bilingual())
     }
 
@@ -243,6 +269,7 @@ impl ModelManager {
             self.active_model_id = MOCK_MODEL_ID.to_string();
             self.active_backend = "mock".to_string();
             self.active_ram_mb = 1;
+            self.invalidate_cache();
             let engine: Arc<dyn SttEngine> = Arc::new(MockSttEngine::new_persian_bilingual());
             return Ok((engine, self.mock_model_info()));
         }
@@ -267,6 +294,7 @@ impl ModelManager {
         self.active_model_id = model_id.to_string();
         self.active_backend = "tinyasr".to_string();
         self.active_ram_mb = ram_mb;
+        self.invalidate_cache();
 
         let info = self
             .inspect_pack_info(&target_path)
@@ -289,6 +317,7 @@ impl ModelManager {
         self.active_model_id = MOCK_MODEL_ID.to_string();
         self.active_backend = "mock".to_string();
         self.active_ram_mb = 1;
+        self.invalidate_cache();
         let engine: Arc<dyn SttEngine> = Arc::new(MockSttEngine::new_persian_bilingual());
         (engine, self.mock_model_info())
     }
@@ -313,6 +342,7 @@ impl ModelManager {
             let _header = peek_tzf_header(source_path)?;
             let dest = self.models_dir.join(file_name);
             copy_atomic(source_path, &dest)?;
+            self.invalidate_cache();
             self.inspect_pack_info(&dest).ok_or_else(|| {
                 AppError::InvalidModelFormat("imported pack failed metadata inspection".into())
             })
@@ -330,6 +360,7 @@ impl ModelManager {
             };
             let dest = self.models_dir.join(dest_name);
             copy_atomic(source_path, &dest)?;
+            self.invalidate_cache();
             Ok(ModelInfo {
                 id: "silero-vad".to_string(),
                 name: "Silero VAD Companion (ONNX)".to_string(),

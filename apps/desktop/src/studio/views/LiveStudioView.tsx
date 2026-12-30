@@ -6,6 +6,7 @@ import {
   Mic,
   Pencil,
   Square,
+  Wand2,
   X,
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
@@ -26,11 +27,13 @@ import {
 import type { StudioStrings } from '../../shared/i18n';
 import {
   cancelDictation,
+  previewPostproc,
   saveHistoryItem,
   startDictation,
   stopDictation,
 } from '../../shared/ipc';
 import { telemetryStore } from '../../shared/telemetryStore';
+import { transcriptStore } from '../../shared/transcriptStore';
 import type {
   AppConfig,
   AppConfigPatch,
@@ -38,18 +41,18 @@ import type {
   InjectionMode,
   LanguageMode,
   PipelineState,
-  TranscriptDelta,
+  WritingStyle,
 } from '../../shared/types';
+import { WRITING_STYLE_PRESETS } from '../presets';
 import type { StudioToast } from '../StudioApp';
 
 export interface LiveStudioViewProps {
   config: AppConfig;
   pipelineState: PipelineState;
-  latestDelta: TranscriptDelta | null;
   engineStatus: EngineStatus | null;
   paused: boolean;
   strings: StudioStrings;
-  onUpdateConfig: (patch: AppConfigPatch) => Promise<void>;
+  onUpdateConfig: (patch: AppConfigPatch) => Promise<boolean | void> | void;
   onPushToast: (toast: Omit<StudioToast, 'id'>, durationMs?: number) => string;
 }
 
@@ -57,6 +60,13 @@ const INJECTION_ORDER: readonly InjectionMode[] = [
   'auto_type',
   'clipboard_safe',
   'overlay_only',
+];
+
+const WRITING_STYLE_ORDER: readonly WritingStyle[] = [
+  'standard',
+  'formal',
+  'casual',
+  'code',
 ];
 
 function renderBidiInline(
@@ -79,7 +89,6 @@ function renderBidiInline(
 export function LiveStudioView({
   config,
   pipelineState,
-  latestDelta,
   engineStatus,
   paused,
   strings,
@@ -92,40 +101,141 @@ export function LiveStudioView({
   const shortcutLabel =
     binding === 'AltRight' ? strings.shortcuts.rightAlt : binding;
 
-  const [committedText, setCommittedText] = useState('');
-  const [draftOpen, setDraftOpen] = useState('');
-  const [draftTail, setDraftTail] = useState('');
-  const [detectedLang, setDetectedLang] = useState<string | null>(null);
+  // Hydrate from transcriptStore while respecting prior Edit/Clear across tab switches
+  const [committedText, setCommittedText] = useState(() => {
+    if (
+      transcriptStore.seq > transcriptStore.workbenchAppliedSeq &&
+      transcriptStore.latestDelta
+    ) {
+      return transcriptStore.latestDelta.fullCommitted;
+    }
+    return transcriptStore.workbenchCommitted;
+  });
+  const [draftOpen, setDraftOpen] = useState(() =>
+    transcriptStore.seq > transcriptStore.workbenchAppliedSeq &&
+    transcriptStore.latestDelta
+      ? transcriptStore.latestDelta.draftOpen
+      : '',
+  );
+  const [draftTail, setDraftTail] = useState(() =>
+    transcriptStore.seq > transcriptStore.workbenchAppliedSeq &&
+    transcriptStore.latestDelta
+      ? transcriptStore.latestDelta.draftTail
+      : '',
+  );
+  const [detectedLang, setDetectedLang] = useState<string | null>(() => {
+    if (
+      transcriptStore.seq > transcriptStore.workbenchAppliedSeq &&
+      transcriptStore.latestDelta
+    ) {
+      return (
+        transcriptStore.latestDelta.detectedLanguage ??
+        transcriptStore.workbenchDetectedLang
+      );
+    }
+    return transcriptStore.workbenchDetectedLang;
+  });
   const [isEditing, setIsEditing] = useState(false);
   const [copied, setCopied] = useState(false);
   const [hasInteractedWithRing, setHasInteractedWithRing] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [formatting, setFormatting] = useState(false);
+  const [sessionDurationMs, setSessionDurationMs] = useState<number>(0);
 
-  const sessionStartRef = useRef<number>(Date.now());
+  const sessionStartRef = useRef<number | null>(null);
+  const prevPipelineStateRef = useRef<PipelineState>(pipelineState);
+  const committedTextRef = useRef<string>(committedText);
+  committedTextRef.current = committedText;
+  const mountedRef = useRef<boolean>(true);
+  const copiedTimerRef = useRef<number | null>(null);
   const vuBarRef = useRef<HTMLDivElement | null>(null);
   const clipDotRef = useRef<HTMLSpanElement | null>(null);
   const latencyRef = useRef<HTMLSpanElement | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const isDictating =
     pipelineState === 'listening' ||
     pipelineState === 'speaking' ||
     pipelineState === 'processing';
 
+  // Single external pub/sub subscription for 15 Hz transcript deltas (zero root re-renders)
   useEffect(() => {
-    if (!latestDelta) return;
-    setCommittedText(latestDelta.fullCommitted);
-    setDraftOpen(latestDelta.draftOpen);
-    setDraftTail(latestDelta.draftTail);
-    if (latestDelta.detectedLanguage) {
-      setDetectedLang(latestDelta.detectedLanguage);
+    const syncFromStore = (store: typeof transcriptStore) => {
+      const delta = store.latestDelta;
+      if (!delta || store.seq <= store.workbenchAppliedSeq) return;
+      store.markApplied(store.seq, delta.fullCommitted, delta.detectedLanguage);
+      setCommittedText(delta.fullCommitted);
+      setDraftOpen(delta.draftOpen);
+      setDraftTail(delta.draftTail);
+      if (delta.detectedLanguage) {
+        setDetectedLang(delta.detectedLanguage);
+      }
+      if (latencyRef.current && delta.latencyMs > 0) {
+        latencyRef.current.textContent = `${delta.latencyMs} ms`;
+      }
+      if (delta.draftOpen || delta.draftTail) {
+        setIsEditing(false);
+      }
+    };
+
+    // Mark any background delta hydrated during mount as applied
+    if (
+      transcriptStore.seq > transcriptStore.workbenchAppliedSeq &&
+      transcriptStore.latestDelta
+    ) {
+      const d = transcriptStore.latestDelta;
+      transcriptStore.markApplied(
+        transcriptStore.seq,
+        d.fullCommitted,
+        d.detectedLanguage,
+      );
+      if (latencyRef.current && d.latencyMs > 0) {
+        latencyRef.current.textContent = `${d.latencyMs} ms`;
+      }
     }
-    if (latencyRef.current && latestDelta.latencyMs > 0) {
-      latencyRef.current.textContent = `${latestDelta.latencyMs} ms`;
+
+    const unsub = transcriptStore.subscribe(syncFromStore);
+    return () => {
+      unsub();
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+        copiedTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  // Track session timing across both Studio and global-hotkey triggers + clear transient drafts on finish
+  useEffect(() => {
+    const prev = prevPipelineStateRef.current;
+    prevPipelineStateRef.current = pipelineState;
+
+    const wasActive =
+      prev === 'listening' || prev === 'speaking' || prev === 'processing';
+    const isNowActive =
+      pipelineState === 'listening' ||
+      pipelineState === 'speaking' ||
+      pipelineState === 'processing';
+
+    if (!wasActive && isNowActive) {
+      sessionStartRef.current = Date.now();
+      setSessionDurationMs(0);
+    } else if (wasActive && !isNowActive) {
+      if (sessionStartRef.current !== null) {
+        setSessionDurationMs(Math.max(0, Date.now() - sessionStartRef.current));
+      }
+      setDraftOpen('');
+      setDraftTail('');
+    } else if (pipelineState === 'idle' || pipelineState === 'error') {
+      setDraftOpen('');
+      setDraftTail('');
     }
-    if (latestDelta.draftOpen || latestDelta.draftTail) {
-      setIsEditing(false);
-    }
-  }, [latestDelta]);
+  }, [pipelineState]);
 
   // Imperative 60 Hz DOM VU bar & latency updater — ZERO React re-renders
   useEffect(() => {
@@ -158,6 +268,20 @@ export function LiveStudioView({
     return trimmed ? trimmed.split(/\s+/).length : 0;
   }, [combinedText]);
 
+  const charCount = combinedText.length;
+
+  const wpm = useMemo(() => {
+    if (wordCount < 2) return null;
+    const elapsedMs = isDictating
+      ? sessionStartRef.current !== null
+        ? Date.now() - sessionStartRef.current
+        : 0
+      : sessionDurationMs;
+    if (elapsedMs < 1500) return null;
+    const calculated = Math.round((wordCount / elapsedMs) * 60_000);
+    return calculated > 0 && calculated < 600 ? calculated : null;
+  }, [wordCount, isDictating, sessionDurationMs]);
+
   const transcriptDir = useMemo(
     () => detectDirection(combinedText, detectedLang ?? config.stt.languageMode),
     [combinedText, detectedLang, config.stt.languageMode],
@@ -168,6 +292,14 @@ export function LiveStudioView({
     if (containsPersianOrArabic(sample)) return true;
     return transcriptDir === 'rtl' && !/[A-Za-z]/.test(sample);
   }, [draftOpen, draftTail, transcriptDir]);
+
+  const renderedCommitted = useMemo(
+    () =>
+      committedText
+        ? renderBidiInline(committedText, transcriptDir, 'lc')
+        : null,
+    [committedText, transcriptDir],
+  );
 
   const handleToggleDictation = async () => {
     try {
@@ -205,18 +337,77 @@ export function LiveStudioView({
     try {
       await navigator.clipboard.writeText(text);
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 1600);
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
+      copiedTimerRef.current = window.setTimeout(() => {
+        copiedTimerRef.current = null;
+        setCopied(false);
+      }, 1600);
     } catch {
       onPushToast({ tone: 'warning', message: strings.studio.copyFailedToast });
     }
   };
 
   const handleClear = () => {
+    transcriptStore.clearWorkbench();
     setCommittedText('');
     setDraftOpen('');
     setDraftTail('');
     setDetectedLang(null);
+    setSessionDurationMs(0);
+    sessionStartRef.current = null;
     setIsEditing(false);
+  };
+
+  const handleFormatTranscript = async () => {
+    const text = combinedText.trim();
+    if (!text || isDictating || formatting) return;
+    const preSeq = transcriptStore.seq;
+    const preClearedVersion = transcriptStore.sessionClearedVersion;
+    const preCommittedText = committedTextRef.current;
+
+    const isStale = () =>
+      !mountedRef.current ||
+      transcriptStore.seq !== preSeq ||
+      transcriptStore.sessionClearedVersion !== preClearedVersion ||
+      committedTextRef.current !== preCommittedText ||
+      prevPipelineStateRef.current !== 'idle';
+
+    setFormatting(true);
+    try {
+      const res = await previewPostproc(text, config.stt);
+      if (isStale()) return;
+      const formatted = res.formatted;
+      if (formatted === preCommittedText && !draftOpen && !draftTail) {
+        onPushToast({
+          tone: 'info',
+          message: strings.studio.formattedNoChangesToast,
+        });
+      } else {
+        setCommittedText(formatted);
+        setDraftOpen('');
+        setDraftTail('');
+        transcriptStore.setWorkbenchCommitted(formatted);
+        onPushToast({
+          tone: 'success',
+          message: strings.studio.formattedToast,
+        });
+      }
+    } catch (err) {
+      if (isStale()) return;
+      onPushToast({
+        tone: 'warning',
+        message:
+          err instanceof Error
+            ? err.message
+            : strings.studio.formatFailedToast,
+      });
+    } finally {
+      if (mountedRef.current) {
+        setFormatting(false);
+      }
+    }
   };
 
   const handleSaveToHistory = async () => {
@@ -227,8 +418,14 @@ export function LiveStudioView({
       const hasFa = containsPersianOrArabic(text);
       const hasEn = /[A-Za-z]/.test(text);
       const language = hasFa && hasEn ? 'mixed' : hasFa ? 'fa' : 'en';
+      const durationMs =
+        sessionDurationMs > 0
+          ? sessionDurationMs
+          : sessionStartRef.current !== null
+            ? Math.max(1000, Date.now() - sessionStartRef.current)
+            : 1000;
       await saveHistoryItem({
-        durationMs: Math.max(1000, Date.now() - sessionStartRef.current),
+        durationMs,
         language,
         modelId: engineStatus?.activeModelId ?? config.stt.activeModelId,
         injectionMode: config.injection.mode,
@@ -244,6 +441,18 @@ export function LiveStudioView({
     } finally {
       setSaving(false);
     }
+  };
+
+  const activeWritingStyle: WritingStyle =
+    config.stt.writingStyle in strings.writingStyles
+      ? config.stt.writingStyle
+      : 'standard';
+
+  const cycleWritingStyle = () => {
+    const idx = WRITING_STYLE_ORDER.indexOf(activeWritingStyle);
+    const next =
+      WRITING_STYLE_ORDER[(idx + 1) % WRITING_STYLE_ORDER.length] ?? 'standard';
+    void onUpdateConfig({ stt: WRITING_STYLE_PRESETS[next] });
   };
 
   const cycleInjectionMode = () => {
@@ -363,11 +572,11 @@ export function LiveStudioView({
             title={strings.studio.latencyTitle}
             className="shrink-0 whitespace-nowrap font-mono-tech text-[12px] text-fg-muted"
           >
-            {latestDelta?.latencyMs ? `${latestDelta.latencyMs} ms` : '— ms'}
+            — ms
           </span>
         </div>
 
-        {/* Quick Language & Output Mode */}
+        {/* Quick Language, Writing Style & Output Mode */}
         <div className="flex shrink-0 items-center gap-2">
           <SegmentedControl
             value={config.stt.languageMode}
@@ -377,6 +586,17 @@ export function LiveStudioView({
             }
             aria-label={strings.audio.defaultLang}
           />
+
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={cycleWritingStyle}
+            title={strings.studio.writingStyleCycleTitle(
+              strings.writingStyles[activeWritingStyle].label,
+            )}
+          >
+            {strings.writingStyles[activeWritingStyle].label}
+          </Button>
 
           <Button
             variant="secondary"
@@ -398,12 +618,27 @@ export function LiveStudioView({
             </h2>
             {wordCount > 0 ? (
               <span className="font-mono-tech text-[12px] text-fg-muted">
-                {strings.studio.wordsCount(wordCount)}
+                {strings.studio.wordsCount(wordCount)} ·{' '}
+                {strings.studio.charsCount(charCount)}
+                {wpm !== null ? ` · ${strings.studio.wpmBadge(wpm)}` : ''}
               </span>
             ) : null}
           </div>
 
           <div className="flex flex-wrap items-center gap-1 max-[480px]:w-full max-[480px]:justify-between">
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={!combinedText || isDictating || formatting}
+              onClick={() => void handleFormatTranscript()}
+              className="max-[480px]:px-2 max-[480px]:text-[12px]"
+            >
+              <Wand2 className="size-3.5" strokeWidth={1.6} />
+              <span>
+                {formatting ? strings.studio.formatting : strings.studio.format}
+              </span>
+            </Button>
+
             <Button
               variant={isEditing ? 'secondary' : 'ghost'}
               size="sm"
@@ -465,7 +700,11 @@ export function LiveStudioView({
             <textarea
               dir={transcriptDir}
               value={committedText}
-              onChange={(e) => setCommittedText(e.target.value)}
+              onChange={(e) => {
+                const next = e.target.value;
+                setCommittedText(next);
+                transcriptStore.setWorkbenchCommitted(next);
+              }}
               placeholder={strings.studio.textareaPlaceholder}
               className={cn(
                 'bidi-plaintext h-full min-h-36 w-full resize-none rounded-lg border border-hairline bg-surface p-3.5 text-[15px] leading-[1.75] text-fg placeholder:text-fg-muted focus:border-accent-border focus:outline-none',
@@ -485,7 +724,7 @@ export function LiveStudioView({
             >
               {committedText ? (
                 <span className="font-normal text-fg">
-                  {renderBidiInline(committedText, transcriptDir, 'lc')}
+                  {renderedCommitted}
                   {draftOpen || draftTail ? '\u0020' : ''}
                 </span>
               ) : null}

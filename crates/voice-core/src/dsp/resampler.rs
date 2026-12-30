@@ -6,6 +6,7 @@ use rubato::{
 pub const TARGET_SAMPLE_RATE_HZ: u32 = 16_000;
 pub const RNNOISE_SAMPLE_RATE_HZ: u32 = 48_000;
 pub const RNNOISE_FRAME_SIZE: usize = 480;
+#[cfg(feature = "rnnoise")]
 const I16_SCALE: f32 = 32_768.0;
 
 /// 2nd-order Butterworth High-Pass Filter (60 Hz @ 16 kHz, Q = 0.7071).
@@ -73,6 +74,7 @@ struct ResamplerStage {
     pending: Vec<f32>,
     in_buf: Vec<Vec<f32>>,
     out_buf: Vec<Vec<f32>>,
+    has_processed: bool,
 }
 
 impl ResamplerStage {
@@ -103,15 +105,20 @@ impl ResamplerStage {
             pending: Vec::with_capacity(chunk_size * 2),
             in_buf,
             out_buf,
+            has_processed: false,
         })
     }
 
     fn reset(&mut self) {
         self.resampler.reset();
         self.pending.clear();
+        self.has_processed = false;
     }
 
     fn push_and_process(&mut self, input: &[f32], out: &mut Vec<f32>) -> Result<(), VoiceError> {
+        if input.is_empty() {
+            return Ok(());
+        }
         self.pending.extend_from_slice(input);
         let mut consumed = 0usize;
         while self.pending.len() - consumed >= self.chunk_size {
@@ -124,10 +131,48 @@ impl ResamplerStage {
                 .process_into_buffer(&self.in_buf, &mut self.out_buf, None)
                 .map_err(|e| VoiceError::DspInit(format!("rubato process failed: {e}")))?;
             out.extend_from_slice(&self.out_buf[0][..out_frames]);
+            self.has_processed = true;
         }
         if consumed > 0 {
             self.pending.drain(..consumed);
         }
+        Ok(())
+    }
+
+    /// Zero-pads any buffered tail samples plus the sinc filter's internal delay so final speech
+    /// frames are never clipped when stopping a recording session.
+    fn flush(&mut self, out: &mut Vec<f32>) -> Result<(), VoiceError> {
+        if self.pending.is_empty() && !self.has_processed {
+            return Ok(());
+        }
+        let mut trailing_zeros = 0usize;
+        if !self.pending.is_empty() {
+            let valid = self.pending.len();
+            self.in_buf[0].clear();
+            self.in_buf[0].extend_from_slice(&self.pending);
+            self.in_buf[0].resize(self.chunk_size, 0.0);
+            trailing_zeros = self.chunk_size - valid;
+            self.pending.clear();
+
+            let (_, out_frames) = self
+                .resampler
+                .process_into_buffer(&self.in_buf, &mut self.out_buf, None)
+                .map_err(|e| VoiceError::DspInit(format!("rubato flush failed: {e}")))?;
+            out.extend_from_slice(&self.out_buf[0][..out_frames]);
+            self.has_processed = true;
+        }
+
+        // Flush the 64-tap sinc lookahead delay (~32 input samples) if not already covered by zero pad.
+        if trailing_zeros < 32 {
+            self.in_buf[0].clear();
+            self.in_buf[0].resize(self.chunk_size, 0.0);
+            let (_, out_frames) = self
+                .resampler
+                .process_into_buffer(&self.in_buf, &mut self.out_buf, None)
+                .map_err(|e| VoiceError::DspInit(format!("rubato delay flush failed: {e}")))?;
+            out.extend_from_slice(&self.out_buf[0][..out_frames]);
+        }
+        self.has_processed = false;
         Ok(())
     }
 }
@@ -155,7 +200,9 @@ pub struct DspChain {
     #[cfg(feature = "rnnoise")]
     denoise: Option<Box<nnnoiseless::DenoiseState<'static>>>,
     rnnoise_fifo: Vec<f32>,
+    #[cfg(feature = "rnnoise")]
     rnnoise_in: [f32; RNNOISE_FRAME_SIZE],
+    #[cfg(feature = "rnnoise")]
     rnnoise_out: [f32; RNNOISE_FRAME_SIZE],
     scratch_48k: Vec<f32>,
     scratch_denoised_48k: Vec<f32>,
@@ -235,7 +282,9 @@ impl DspChain {
             #[cfg(feature = "rnnoise")]
             denoise,
             rnnoise_fifo: Vec::with_capacity(RNNOISE_FRAME_SIZE * 4),
+            #[cfg(feature = "rnnoise")]
             rnnoise_in: [0.0; RNNOISE_FRAME_SIZE],
+            #[cfg(feature = "rnnoise")]
             rnnoise_out: [0.0; RNNOISE_FRAME_SIZE],
             scratch_48k: Vec::with_capacity(RNNOISE_FRAME_SIZE * 4),
             scratch_denoised_48k: Vec::with_capacity(RNNOISE_FRAME_SIZE * 4),
@@ -281,46 +330,16 @@ impl DspChain {
         let mut rnnoise_vad: Option<f32> = None;
 
         if self.rnnoise_active {
-            self.scratch_48k.clear();
             if let Some(stage_a) = &mut self.stage_to_48k {
+                self.scratch_48k.clear();
                 stage_a.push_and_process(input, &mut self.scratch_48k)?;
+                self.rnnoise_fifo.extend_from_slice(&self.scratch_48k);
             } else {
-                self.scratch_48k.extend_from_slice(input);
+                // Direct copy into RNNoise FIFO without redundant intermediate `scratch_48k` buffer.
+                self.rnnoise_fifo.extend_from_slice(input);
             }
 
-            self.rnnoise_fifo.extend_from_slice(&self.scratch_48k);
-            self.scratch_denoised_48k.clear();
-
-            #[cfg(feature = "rnnoise")]
-            if let Some(denoise) = &mut self.denoise {
-                let mut consumed = 0usize;
-                let mut vad_max = 0.0_f32;
-                let mut ran_any = false;
-
-                while self.rnnoise_fifo.len() - consumed >= RNNOISE_FRAME_SIZE {
-                    for i in 0..RNNOISE_FRAME_SIZE {
-                        let scaled = (self.rnnoise_fifo[consumed + i] * I16_SCALE)
-                            .clamp(-32_768.0, 32_767.0);
-                        self.rnnoise_in[i] = scaled;
-                    }
-                    consumed += RNNOISE_FRAME_SIZE;
-
-                    let vad = denoise.process_frame(&mut self.rnnoise_out, &self.rnnoise_in);
-                    vad_max = vad_max.max(vad);
-                    ran_any = true;
-
-                    for &y in &self.rnnoise_out {
-                        self.scratch_denoised_48k
-                            .push((y / I16_SCALE).clamp(-1.0, 1.0));
-                    }
-                }
-                if consumed > 0 {
-                    self.rnnoise_fifo.drain(..consumed);
-                }
-                if ran_any {
-                    rnnoise_vad = Some(vad_max);
-                }
-            }
+            rnnoise_vad = self.drain_rnnoise_frames();
 
             if !self.scratch_denoised_48k.is_empty() {
                 if let Some(stage_c) = &mut self.stage_to_16k {
@@ -340,5 +359,85 @@ impl DspChain {
             rnnoise_vad,
             rnnoise_active: self.rnnoise_active,
         })
+    }
+
+    /// Zero-pads and drains any remaining partial `stage_to_48k`, `rnnoise_fifo`, and
+    /// `stage_to_16k` tail samples so final speech syllables are never clipped on session stop.
+    pub fn flush(&mut self) -> Result<DspOutput<'_>, VoiceError> {
+        self.out_16k.clear();
+        let mut rnnoise_vad: Option<f32> = None;
+
+        if self.rnnoise_active {
+            if let Some(stage_a) = &mut self.stage_to_48k {
+                self.scratch_48k.clear();
+                stage_a.flush(&mut self.scratch_48k)?;
+                self.rnnoise_fifo.extend_from_slice(&self.scratch_48k);
+            }
+
+            if !self.rnnoise_fifo.is_empty() {
+                let rem = self.rnnoise_fifo.len() % RNNOISE_FRAME_SIZE;
+                if rem != 0 {
+                    self.rnnoise_fifo
+                        .resize(self.rnnoise_fifo.len() + (RNNOISE_FRAME_SIZE - rem), 0.0);
+                }
+                rnnoise_vad = self.drain_rnnoise_frames();
+            } else {
+                self.scratch_denoised_48k.clear();
+            }
+
+            if let Some(stage_c) = &mut self.stage_to_16k {
+                if !self.scratch_denoised_48k.is_empty() {
+                    stage_c.push_and_process(&self.scratch_denoised_48k, &mut self.out_16k)?;
+                }
+                stage_c.flush(&mut self.out_16k)?;
+            }
+        } else if let Some(stage_c) = &mut self.stage_to_16k {
+            stage_c.flush(&mut self.out_16k)?;
+        }
+
+        if !self.out_16k.is_empty() {
+            self.hpf.process_in_place(&mut self.out_16k);
+        }
+
+        Ok(DspOutput {
+            samples_16khz: &self.out_16k,
+            rnnoise_vad,
+            rnnoise_active: self.rnnoise_active,
+        })
+    }
+
+    fn drain_rnnoise_frames(&mut self) -> Option<f32> {
+        self.scratch_denoised_48k.clear();
+        #[cfg(feature = "rnnoise")]
+        if let Some(denoise) = &mut self.denoise {
+            let mut consumed = 0usize;
+            let mut vad_max = 0.0_f32;
+            let mut ran_any = false;
+
+            while self.rnnoise_fifo.len() - consumed >= RNNOISE_FRAME_SIZE {
+                for i in 0..RNNOISE_FRAME_SIZE {
+                    let scaled =
+                        (self.rnnoise_fifo[consumed + i] * I16_SCALE).clamp(-32_768.0, 32_767.0);
+                    self.rnnoise_in[i] = scaled;
+                }
+                consumed += RNNOISE_FRAME_SIZE;
+
+                let vad = denoise.process_frame(&mut self.rnnoise_out, &self.rnnoise_in);
+                vad_max = vad_max.max(vad);
+                ran_any = true;
+
+                for &y in &self.rnnoise_out {
+                    self.scratch_denoised_48k
+                        .push((y / I16_SCALE).clamp(-1.0, 1.0));
+                }
+            }
+            if consumed > 0 {
+                self.rnnoise_fifo.drain(..consumed);
+            }
+            if ran_any {
+                return Some(vad_max);
+            }
+        }
+        None
     }
 }

@@ -1,5 +1,5 @@
 import { Lock, Move } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { cn } from '../../components/ui/cn';
 import {
   Button,
@@ -14,6 +14,7 @@ import { LiquidRingCanvas } from '../../liquid/LiquidRingCanvas';
 import { LIQUID_THEME_META } from '../../liquid/themes';
 import type { StudioStrings } from '../../shared/i18n';
 import { setOverlayDragMode } from '../../shared/ipc';
+import { useDebouncedSlider } from '../../shared/useDebouncedSlider';
 import type {
   AppConfig,
   AppConfigPatch,
@@ -24,6 +25,7 @@ import type { StudioToast } from '../StudioApp';
 
 export interface OverlaySettingsViewProps {
   config: AppConfig;
+  paused: boolean;
   strings: StudioStrings;
   onUpdateConfig: (patch: AppConfigPatch) => Promise<void>;
   onPushToast: (toast: Omit<StudioToast, 'id'>, durationMs?: number) => string;
@@ -37,20 +39,41 @@ const PREVIEW_RING_PX: Record<OverlaySizePreset, number> = {
 
 export function OverlaySettingsView({
   config,
+  paused,
   strings,
   onUpdateConfig,
   onPushToast,
 }: OverlaySettingsViewProps) {
   const [dragUnlocked, setDragUnlocked] = useState(false);
+  const dragUnlockedRef = useRef(false);
+  dragUnlockedRef.current = dragUnlocked;
 
-  // Lock overlay drag mode automatically on unmount so overlay never stays stuck clickable
+  const opacitySlider = useDebouncedSlider(config.overlay.opacity, (opacity) => {
+    void onUpdateConfig({ overlay: { opacity } });
+  });
+
+  const reactivitySlider = useDebouncedSlider(
+    config.overlay.reactivity,
+    (reactivity) => {
+      void onUpdateConfig({ overlay: { reactivity } });
+    },
+  );
+
+  const captionFadeSlider = useDebouncedSlider(
+    config.overlay.captionFadeDelayMs,
+    (captionFadeDelayMs) => {
+      void onUpdateConfig({ overlay: { captionFadeDelayMs } });
+    },
+  );
+
+  // Lock overlay drag mode strictly on unmount so toggling lock never double-fires IPC
   useEffect(() => {
     return () => {
-      if (dragUnlocked) {
+      if (dragUnlockedRef.current) {
         void setOverlayDragMode(false).catch(() => {});
       }
     };
-  }, [dragUnlocked]);
+  }, []);
 
   const handleToggleDragUnlock = async () => {
     const next = !dragUnlocked;
@@ -121,12 +144,13 @@ export function OverlaySettingsView({
               <LiquidRingCanvas
                 size={previewRingSize}
                 theme={config.overlay.theme}
-                opacity={config.overlay.opacity}
-                reactivity={config.overlay.reactivity}
+                opacity={opacitySlider.value}
+                reactivity={reactivitySlider.value}
                 rendererCompatibilityMode={
                   config.overlay.rendererCompatibilityMode
                 }
                 pipelineState="listening"
+                paused={paused}
                 interactive={true}
                 autoLifecycle={false}
               />
@@ -228,7 +252,7 @@ export function OverlaySettingsView({
                   dir="ltr"
                   className="font-mono-tech text-[12.5px] text-fg-secondary"
                 >
-                  {Math.round(config.overlay.opacity * 100)}%
+                  {Math.round(opacitySlider.value * 100)}%
                 </span>
               }
             >
@@ -236,12 +260,13 @@ export function OverlaySettingsView({
                 min={0.35}
                 max={1.0}
                 step={0.01}
-                value={config.overlay.opacity}
+                value={opacitySlider.value}
                 onChange={(e) =>
-                  void onUpdateConfig({
-                    overlay: { opacity: Number.parseFloat(e.target.value) },
-                  })
+                  opacitySlider.setValue(Number.parseFloat(e.target.value))
                 }
+                onPointerUp={opacitySlider.flush}
+                onKeyUp={opacitySlider.flush}
+                onBlur={opacitySlider.flush}
                 aria-label={strings.overlay.opacity}
               />
             </SettingRow>
@@ -253,7 +278,7 @@ export function OverlaySettingsView({
                   dir="ltr"
                   className="font-mono-tech text-[12.5px] text-fg-secondary"
                 >
-                  {config.overlay.reactivity.toFixed(2)}×
+                  {reactivitySlider.value.toFixed(2)}×
                 </span>
               }
             >
@@ -261,12 +286,13 @@ export function OverlaySettingsView({
                 min={0.25}
                 max={2.0}
                 step={0.05}
-                value={config.overlay.reactivity}
+                value={reactivitySlider.value}
                 onChange={(e) =>
-                  void onUpdateConfig({
-                    overlay: { reactivity: Number.parseFloat(e.target.value) },
-                  })
+                  reactivitySlider.setValue(Number.parseFloat(e.target.value))
                 }
+                onPointerUp={reactivitySlider.flush}
+                onKeyUp={reactivitySlider.flush}
+                onBlur={reactivitySlider.flush}
                 aria-label={strings.overlay.reactivity}
               />
             </SettingRow>
@@ -360,7 +386,7 @@ export function OverlaySettingsView({
                     dir="ltr"
                     className="font-mono-tech text-[12.5px] text-fg-secondary"
                   >
-                    {(config.overlay.captionFadeDelayMs / 1000).toFixed(1)} s
+                    {(captionFadeSlider.value / 1000).toFixed(1)} s
                   </span>
                 }
               >
@@ -368,14 +394,15 @@ export function OverlaySettingsView({
                   min={1000}
                   max={10000}
                   step={250}
-                  value={config.overlay.captionFadeDelayMs}
+                  value={captionFadeSlider.value}
                   onChange={(e) =>
-                    void onUpdateConfig({
-                      overlay: {
-                        captionFadeDelayMs: Number.parseInt(e.target.value, 10),
-                      },
-                    })
+                    captionFadeSlider.setValue(
+                      Number.parseInt(e.target.value, 10),
+                    )
                   }
+                  onPointerUp={captionFadeSlider.flush}
+                  onKeyUp={captionFadeSlider.flush}
+                  onBlur={captionFadeSlider.flush}
                   aria-label={strings.overlay.captionFade}
                 />
               </SettingRow>

@@ -21,8 +21,8 @@ export interface LiquidRingCanvasProps {
 }
 
 /**
- * Reusable React wrapper mounting `LiquidRingEngine` onto a transparent WebGL2 canvas.
- * Shared identically between `OverlayApp` and `LiveStudioView`.
+ * Reusable React wrapper mounting `LiquidRingEngine` onto a transparent WebGL2 canvas
+ * for Studio views (`LiveStudioView`, `OverlaySettingsView`).
  * Never applies CSS `backdrop-filter` on the canvas or its container.
  */
 export function LiquidRingCanvas({

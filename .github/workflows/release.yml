@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v1.0.0)'
+        description: 'Release tag (e.g. v1.1.0)'
         required: false
-        default: 'v1.0.0'
+        default: 'v1.1.0'
 
 permissions:
   contents: write
@@ -54,9 +54,9 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
+          sudo apt-get remove -y libappindicator3-dev || true
           sudo apt-get install -y \
             libwebkit2gtk-4.1-dev \
-            libappindicator3-dev \
             libayatana-appindicator3-dev \
             librsvg2-dev \
             patchelf \
@@ -75,10 +75,11 @@ jobs:
           chmod +x scripts/fetch-models.sh
           ./scripts/fetch-models.sh
 
-      - name: Verify Rust tests & clippy
+      - name: Verify Rust tests, clippy & frontend typecheck
         run: |
           cargo test --workspace
           cargo clippy --workspace --all-targets -- -D warnings
+          pnpm --dir apps/desktop typecheck
 
       - name: Build & Publish Btype Installers
         uses: tauri-apps/tauri-action@v0
@@ -86,12 +87,21 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           projectPath: apps/desktop
-          tagName: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag || 'v1.0.0' }}
-          releaseName: 'Btype ${{ github.ref_type == ''tag'' && github.ref_name || inputs.tag || ''v1.0.0'' }}'
+          tagName: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag || 'v1.1.0' }}
+          releaseName: 'Btype ${{ github.ref_type == ''tag'' && github.ref_name || inputs.tag || ''v1.1.0'' }}'
           releaseBody: |
-            ## Btype — Offline Real-Time Persian & English Voice-to-Text
+            ## Btype v1.1.0 — Zero-Stall Real-Time Streaming, Pro Persian & English Typography & Power-User Settings
 
             All installers bundle the **Persian (`fa.tzf.gz`)**, **Bilingual English + Persian (`en-fa.tzf.gz`)**, and **Silero VAD (`silero_vad.onnx.gz`)** models for 100% offline dictation right after installation.
+
+            ### What's New in v1.1.0
+            - **Zero-Stall Real-Time Streaming & Direct Typing:** Frontier-anchored prefix stabilizer with 240 ms dwell promotion and proactive silence rollover, session-pinned `IBus` engine (`< 5 ms` begin, zero focus steal / zero clipboard pollution), non-blocking chunk coalescing, safe Right Alt Push-to-Talk deferred flush, warm DSP + RNNoise reuse, and a React-free `< 26 KB` WebGL2 Liquid Ring overlay.
+            - **Complete Persian & English Editorial Rules (`O(n)`, zero-regex, idempotent):**
+              - **Persian:** ZWNJ (`نیم‌فاصله`) prefixes/suffixes/verbs, Academy compound words (`به‌طور`, `هیچ‌کس`, `بی‌دلیل`, `برنامه‌نویسی`, `نرم‌افزار`), invisible/tatweel cleanup, context-aware Persian punctuation (`،؛؟`), and balanced `«»` / `()` spacing.
+              - **English:** Sentence/newline/`"I"` capitalization (protecting URLs, `camelCase`, `snake_case`, versions, paths, and CLI flags), unambiguous contractions (`dont` → `don't`), 130+ canonical tech vocabulary terms (`GitHub`, `TypeScript`, `PostgreSQL`, `FastAPI`, `Kubernetes`), smart `?`/`؟`/`.` auto end-punctuation, and hesitation/stutter cleanup that preserves Persian reduplications and phone numbers/OTPs.
+            - **4 Curated Writing Style Profiles:** Switch instantly between **Standard**, **Formal**, **Casual**, and **Code** from Studio, Live Studio, or the System Tray.
+            - **30+ Bilingual Voice Commands:** Spoken punctuation, balanced quotes/guillemets/brackets, bullets, tabs, headings, and new paragraphs in both Persian and English.
+            - **Power-User Settings & Workbench:** Live Rust-backed Formatting Sandbox, Custom Replacements starter packs (`Persian Tech`, `Persian Formal`, `English Dev`) with JSON import/export, Decoding Speed/Accuracy profiles (`Fastest`, `Balanced`, `Max Accuracy`), native Launch-at-Login autostart (Linux XDG & Windows HKCU), full Config JSON export/import, live word/char/WPM stats, and one-click Re-format in Live Studio.
 
             ### Downloads
             - **Windows 10/11:** Download `Btype_*_x64-setup.exe` (recommended) or `.msi` and run the installer.

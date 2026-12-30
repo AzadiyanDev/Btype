@@ -1,7 +1,7 @@
 use crate::error::VoiceError;
 use crate::types::AudioDeviceInfo;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{SampleFormat, StreamConfig};
+use cpal::{BufferSize, SampleFormat, StreamConfig, SupportedBufferSize};
 use crossbeam_channel::bounded;
 use ringbuf::traits::Producer;
 use ringbuf::HeapProd;
@@ -17,7 +17,6 @@ pub struct CaptureSignals {
     pub producer_dropped_samples: Arc<AtomicU64>,
     pub consumer_parked: AtomicBool,
     pub device_faulted: AtomicBool,
-    pub dsp_thread: std::sync::RwLock<Option<Thread>>,
 }
 
 impl Default for CaptureSignals {
@@ -32,13 +31,6 @@ impl CaptureSignals {
             producer_dropped_samples,
             consumer_parked: AtomicBool::new(false),
             device_faulted: AtomicBool::new(false),
-            dsp_thread: std::sync::RwLock::new(None),
-        }
-    }
-
-    pub fn set_dsp_thread(&self, handle: Thread) {
-        if let Ok(mut guard) = self.dsp_thread.write() {
-            *guard = Some(handle);
         }
     }
 }
@@ -121,14 +113,31 @@ pub fn resolve_input_device(
     Ok((device, supported, name))
 }
 
-/// Opens a zero-allocation `cpal` capture stream on a dedicated owner thread, pushing mono `f32`
-/// samples into `prod`.
+/// Opens a zero-allocation `cpal` capture stream by resolving `device_id` and delegating to
+/// `start_capture_stream_resolved`.
+pub fn start_capture_stream(
+    device_id: Option<String>,
+    prod: HeapProd<f32>,
+    signals: Arc<CaptureSignals>,
+    dsp_thread: Thread,
+) -> Result<CaptureHandle, VoiceError> {
+    let (device, supported, device_name) = resolve_input_device(device_id.as_deref())?;
+    start_capture_stream_resolved(device, supported, device_name, prod, signals, dsp_thread)
+}
+
+/// Opens a zero-allocation `cpal` capture stream on a dedicated owner thread using an already
+/// resolved `(device, supported, device_name)` triple so OS devices are only enumerated once.
+///
+/// Requests a low-latency ~10 ms `BufferSize::Fixed(target_frames)` when supported by the backend,
+/// falling back to `BufferSize::Default` otherwise.
 ///
 /// The OS audio callback performs ZERO heap allocations, ZERO mutex locks, ZERO logging,
 /// and ZERO panics. Multi-channel frames are downmixed on the stack in `1024`-frame slices.
-pub fn start_capture_stream(
-    device_id: Option<String>,
-    mut prod: HeapProd<f32>,
+pub fn start_capture_stream_resolved(
+    device: cpal::Device,
+    supported: cpal::SupportedStreamConfig,
+    device_name: String,
+    prod: HeapProd<f32>,
     signals: Arc<CaptureSignals>,
     dsp_thread: Thread,
 ) -> Result<CaptureHandle, VoiceError> {
@@ -139,105 +148,167 @@ pub fn start_capture_stream(
     let owner_thread = thread::Builder::new()
         .name("vtot-capture-owner".into())
         .spawn(move || {
-            let (device, supported, device_name) = match resolve_input_device(device_id.as_deref())
-            {
-                Ok(v) => v,
-                Err(e) => {
-                    let _ = ready_tx.send(Err(e));
-                    return;
-                }
-            };
-
             let sample_rate_hz = supported.sample_rate().0;
             let channels = supported.channels().max(1);
             let sample_format = supported.sample_format();
-            let config: StreamConfig = supported.into();
-
-            let err_signals = Arc::clone(&signals);
-            let err_fn = move |_err: cpal::StreamError| {
-                err_signals.device_faulted.store(true, Ordering::Release);
+            let buffer_size = match *supported.buffer_size() {
+                SupportedBufferSize::Range { min, max } if min <= max => {
+                    let target_frames = (sample_rate_hz / 100).clamp(min, max);
+                    BufferSize::Fixed(target_frames)
+                }
+                _ => BufferSize::Default,
+            };
+            let config = StreamConfig {
+                channels,
+                sample_rate: supported.sample_rate(),
+                buffer_size,
             };
 
             let ch = channels as usize;
             let inv_ch = 1.0_f32 / (ch as f32);
 
-            let stream_res = match sample_format {
-                SampleFormat::F32 => device
-                    .build_input_stream(
-                        &config,
-                        move |data: &[f32], _: &cpal::InputCallbackInfo| {
-                            push_interleaved_rt(
-                                data,
-                                ch,
-                                inv_ch,
-                                |s| s,
-                                &mut prod,
-                                &signals,
-                                &dsp_thread,
-                            );
-                        },
-                        err_fn,
-                        None,
-                    )
-                    .map_err(|e| VoiceError::AudioStream(e.to_string())),
-                SampleFormat::I16 => device
-                    .build_input_stream(
-                        &config,
-                        move |data: &[i16], _: &cpal::InputCallbackInfo| {
-                            push_interleaved_rt(
-                                data,
-                                ch,
-                                inv_ch,
-                                |s| (s as f32) / 32_768.0,
-                                &mut prod,
-                                &signals,
-                                &dsp_thread,
-                            );
-                        },
-                        err_fn,
-                        None,
-                    )
-                    .map_err(|e| VoiceError::AudioStream(e.to_string())),
-                SampleFormat::U16 => device
-                    .build_input_stream(
-                        &config,
-                        move |data: &[u16], _: &cpal::InputCallbackInfo| {
-                            push_interleaved_rt(
-                                data,
-                                ch,
-                                inv_ch,
-                                |s| ((s as f32) - 32_768.0) / 32_768.0,
-                                &mut prod,
-                                &signals,
-                                &dsp_thread,
-                            );
-                        },
-                        err_fn,
-                        None,
-                    )
-                    .map_err(|e| VoiceError::AudioStream(e.to_string())),
-                SampleFormat::I32 => device
-                    .build_input_stream(
-                        &config,
-                        move |data: &[i32], _: &cpal::InputCallbackInfo| {
-                            push_interleaved_rt(
-                                data,
-                                ch,
-                                inv_ch,
-                                |s| (s as f32) / 2_147_483_648.0,
-                                &mut prod,
-                                &signals,
-                                &dsp_thread,
-                            );
-                        },
-                        err_fn,
-                        None,
-                    )
-                    .map_err(|e| VoiceError::AudioStream(e.to_string())),
-                other => Err(VoiceError::AudioStream(format!(
-                    "unsupported sample format: {other:?}"
-                ))),
+            // Returns `HeapProd<f32>` on stream-build failure without locking during RT callbacks.
+            struct ProdReturnGuard {
+                prod: Option<HeapProd<f32>>,
+                return_slot: Arc<std::sync::Mutex<Option<HeapProd<f32>>>>,
+                committed: Arc<AtomicBool>,
+            }
+            impl Drop for ProdReturnGuard {
+                fn drop(&mut self) {
+                    if !self.committed.load(Ordering::Acquire) {
+                        if let Some(p) = self.prod.take() {
+                            if let Ok(mut g) = self.return_slot.lock() {
+                                *g = Some(p);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let return_slot = Arc::new(std::sync::Mutex::new(Some(prod)));
+            let committed = Arc::new(AtomicBool::new(false));
+
+            let build_with_cfg = |cfg: &StreamConfig| -> Result<cpal::Stream, VoiceError> {
+                let local_prod = return_slot
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.take())
+                    .ok_or_else(|| {
+                        VoiceError::AudioStream("capture ring producer unavailable".into())
+                    })?;
+                let mut guard = ProdReturnGuard {
+                    prod: Some(local_prod),
+                    return_slot: Arc::clone(&return_slot),
+                    committed: Arc::clone(&committed),
+                };
+                let err_signals = Arc::clone(&signals);
+                let err_fn = move |_err: cpal::StreamError| {
+                    err_signals.device_faulted.store(true, Ordering::Release);
+                };
+                let cb_signals = Arc::clone(&signals);
+                let cb_dsp = dsp_thread.clone();
+                match sample_format {
+                    SampleFormat::F32 => device
+                        .build_input_stream(
+                            cfg,
+                            move |data: &[f32], _: &cpal::InputCallbackInfo| {
+                                if let Some(p) = guard.prod.as_mut() {
+                                    push_interleaved_rt(
+                                        data,
+                                        ch,
+                                        inv_ch,
+                                        |s| s,
+                                        p,
+                                        &cb_signals,
+                                        &cb_dsp,
+                                    );
+                                }
+                            },
+                            err_fn,
+                            None,
+                        )
+                        .map_err(|e| VoiceError::AudioStream(e.to_string())),
+                    SampleFormat::I16 => device
+                        .build_input_stream(
+                            cfg,
+                            move |data: &[i16], _: &cpal::InputCallbackInfo| {
+                                if let Some(p) = guard.prod.as_mut() {
+                                    push_interleaved_rt(
+                                        data,
+                                        ch,
+                                        inv_ch,
+                                        |s| (s as f32) / 32_768.0,
+                                        p,
+                                        &cb_signals,
+                                        &cb_dsp,
+                                    );
+                                }
+                            },
+                            err_fn,
+                            None,
+                        )
+                        .map_err(|e| VoiceError::AudioStream(e.to_string())),
+                    SampleFormat::U16 => device
+                        .build_input_stream(
+                            cfg,
+                            move |data: &[u16], _: &cpal::InputCallbackInfo| {
+                                if let Some(p) = guard.prod.as_mut() {
+                                    push_interleaved_rt(
+                                        data,
+                                        ch,
+                                        inv_ch,
+                                        |s| ((s as f32) - 32_768.0) / 32_768.0,
+                                        p,
+                                        &cb_signals,
+                                        &cb_dsp,
+                                    );
+                                }
+                            },
+                            err_fn,
+                            None,
+                        )
+                        .map_err(|e| VoiceError::AudioStream(e.to_string())),
+                    SampleFormat::I32 => device
+                        .build_input_stream(
+                            cfg,
+                            move |data: &[i32], _: &cpal::InputCallbackInfo| {
+                                if let Some(p) = guard.prod.as_mut() {
+                                    push_interleaved_rt(
+                                        data,
+                                        ch,
+                                        inv_ch,
+                                        |s| (s as f32) / 2_147_483_648.0,
+                                        p,
+                                        &cb_signals,
+                                        &cb_dsp,
+                                    );
+                                }
+                            },
+                            err_fn,
+                            None,
+                        )
+                        .map_err(|e| VoiceError::AudioStream(e.to_string())),
+                    other => Err(VoiceError::AudioStream(format!(
+                        "unsupported sample format: {other:?}"
+                    ))),
+                }
             };
+
+            let stream_res = match build_with_cfg(&config) {
+                Ok(s) => Ok(s),
+                Err(_) if config.buffer_size != BufferSize::Default => {
+                    let fallback = StreamConfig {
+                        channels,
+                        sample_rate: supported.sample_rate(),
+                        buffer_size: BufferSize::Default,
+                    };
+                    build_with_cfg(&fallback)
+                }
+                Err(e) => Err(e),
+            };
+            if stream_res.is_ok() {
+                committed.store(true, Ordering::Release);
+            }
 
             let stream = match stream_res {
                 Ok(s) => s,
@@ -316,7 +387,7 @@ fn push_interleaved_rt<T: Copy, F: Fn(T) -> f32>(
     }
 
     // Wake Thread 2 ONLY if it actually parked (zero syscalls during steady streaming).
-    if signals.consumer_parked.swap(false, Ordering::AcqRel) {
+    if signals.consumer_parked.swap(false, Ordering::SeqCst) {
         dsp_thread.unpark();
     }
 }

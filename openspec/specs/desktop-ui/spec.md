@@ -1,12 +1,12 @@
 # Specification: Main Desktop Studio UI, System Tray, Global Shortcuts & OS Text Injection
 
-## 1. Overview
+## Purpose
 
 This specification defines the graphite desktop Studio application (`apps/desktop`), its 6 compact navigation views (with model selection UI removed), Motion/Framer Motion choreography, local SQLite FTS5 history store, background System Tray behavior, cross-platform global hotkey strategy (Windows, Linux X11, Linux Wayland), and zero-clipboard / Unicode/Persian-safe OS live text injection.
 
 ---
 
-## 2. Requirements
+## Requirements
 
 ### Requirement: Matte Graphite Design System, Dark/Light Themes, Bilingual RTL/LTR & Offline Typography
 The Main Studio window (`index.html`, default `960 × 640 px`, min `820 × 540 px`) SHALL present an ultra-quiet, hairline-divided matte graphite console (`Dark`, `Light`, or `System` theme; English LTR default with full Persian RTL switchable in Settings) aligned with the Crimson Liquid overlay and operate 100% offline.
@@ -118,3 +118,42 @@ All OS text injection SHALL run sequentially on Thread 4 (`injector-worker`) so 
 - **GIVEN** VtoT starts on Linux
 - **WHEN** `apps/desktop/src-tauri` initializes before WebView creation
 - **THEN** it SHALL inspect `VTOT_DMABUF_MODE` (`auto|force-on|force-off`) and GPU driver (`/sys/module/nvidia`), applying `WEBKIT_DISABLE_DMABUF_RENDERER=1` automatically ONLY when proprietary NVIDIA quirk mitigation (or explicit user Compatibility Mode) is required, preserving smooth transparent compositing on Intel/AMD Mesa.
+
+### Requirement: Session-Pinned IBus & Coalesced Modifier-Safe Injection
+Thread 4 (`vtot-injector-worker`) SHALL pre-warm and pin the Linux IBus helper (`btype-input`) across the full dictation session via `begin`/`commit`/`end` commands with a per-session negative cache and bounded read timeout, coalesce queued `InjectionRequest` deltas into atomic writes, guarantee non-dropping `EndDictation`, eliminate `xclip`/`wl-paste` focus steals on GNOME XWayland, and prevent held Push-to-Talk modifiers (`Right Alt`) from corrupting synthetic paste chords.
+
+#### Scenario: Mid-Speech Pauses Keep IBus Direct Typing Active Without Stalling
+- **GIVEN** Linux GNOME Wayland or X11 with `ibus-daemon` running during an active dictation session
+- **WHEN** the user pauses for 1.2 seconds mid-sentence and resumes speaking while holding Right Alt
+- **THEN** `btype-input` SHALL remain active without a 450 ms idle teardown or 260 ms re-activation stall, committing resumed words in `< 10 ms`.
+
+#### Scenario: Backlogged Deltas Coalesce Into a Single Atomic Injection
+- **GIVEN** multiple committed deltas arrive in `InjectorWorker` while an injection is running
+- **WHEN** the worker completes the current job
+- **THEN** it SHALL merge all immediately queued compatible deltas into one text payload before executing a single injection cycle.
+
+#### Scenario: Held Push-to-Talk Modifier Does Not Corrupt Tier-2 Wayland Paste
+- **GIVEN** a focused Wayland application rejects IBus direct input while the user physically holds Right Alt
+- **WHEN** committed deltas fall back to Tier-2 `ydotool` paste
+- **THEN** Thread 4 SHALL coalesce pending Tier-2 deltas and paste them cleanly in one atomic swap immediately upon key release rather than firing a corrupted `Ctrl+Alt+V`.
+
+### Requirement: Responsive Non-Blocking Studio State & Persistence
+The Studio frontend SHALL isolate high-frequency `transcript-update` state outside root `StudioApp`, debounce range-slider `updateConfig` persistence with monotonic response sequencing, paginate transcript history with cached date and BiDi formatting, and record shortcuts via layout-independent `KeyboardEvent.code`.
+
+#### Scenario: Slider Dragging Does Not Trigger Per-Pixel Disk Fsync Storms
+- **GIVEN** the user continuously drags an Overlay or Audio range slider
+- **WHEN** slider `onChange` fires rapidly
+- **THEN** visual feedback SHALL update immediately while `update_config` IPC persistence is debounced and sequenced so out-of-order responses never revert newer slider positions.
+
+### Requirement: Power-User Writing Controls, Live Sandbox, Starter Packs & OS Autostart
+Studio SHALL expose writing style profiles, grouped Persian and English typography toggles, an expanded 20+ voice-command reference, a live Rust-backed formatting sandbox, replacement starter packs with JSON export/import, live Studio metrics and re-format controls, OS Launch-at-Login management, decoding speed/accuracy profiles, config JSON export/import, and a Tray Writing Style submenu in English (LTR) and Persian (RTL).
+
+#### Scenario: Live Formatting Sandbox Evaluates Active Rules via Rust Core
+- **GIVEN** the user opens Audio & Text settings and enters a Persian/English test sentence in the live formatting sandbox
+- **WHEN** the user toggles Persian Compounds or English Contractions
+- **THEN** Studio SHALL invoke `preview_postproc` and display the exact formatted output from `PersianPostProcessor` immediately.
+
+#### Scenario: Launch at System Login Synchronizes Native Autostart Entry
+- **GIVEN** the user toggles Launch at Login in General settings on Linux or Windows
+- **WHEN** `set_autostart_enabled` executes
+- **THEN** the backend SHALL create or remove the native user-level autostart entry (`~/.config/autostart/btype.desktop` on Linux or `HKCU\...\Run\Btype` on Windows) without requiring administrator privileges.

@@ -1,12 +1,12 @@
 # Specification: Architecture, Monorepo Workspace, FFI & IPC Contract
 
-## 1. Overview
+## Purpose
 
 This specification defines the Cargo workspace topology, crate boundaries, mobile FFI boundary (`crates/voice-ffi`), Tauri v2 desktop bridge (`apps/desktop`), typed IPC contract, and cross-platform capability isolation rules.
 
 ---
 
-## 2. Requirements
+## Requirements
 
 ### Requirement: Monorepo Workspace Layout
 The repository SHALL be organized as a Cargo workspace separating UI-agnostic voice processing, mobile FFI bindings, and the Tauri v2 desktop application.
@@ -159,3 +159,27 @@ The desktop application SHALL enforce split least-privilege capability profiles 
 - **THEN** the existing instance SHALL raise and focus the `studio` window instead of spawning a duplicate process
 - **AND WHEN** the user executes `vtot --toggle` (or `--start` / `--stop`) on Linux
 - **THEN** the CLI SHALL forward the command over `$XDG_RUNTIME_DIR/vtot.sock` in `< 5 ms` without opening the Studio window.
+
+### Requirement: Lock-Free Main-Thread-Safe Desktop Event & Telemetry Pumping
+The Tauri backend SHALL track `studio` focus and window visibility via lock-free `AtomicBool` flags (zero synchronous GTK/Win32 main-thread queries on 60 Hz telemetry or transcript delivery), execute blocking history/model/audio commands asynchronously off the main thread, diff tray icon/menu updates, and emit `btype://transcript-update` to the overlay only when `overlay.show_caption` is enabled.
+
+#### Scenario: 60 Hz Telemetry Pump Performs Zero Main-Thread Window Queries
+- **GIVEN** active dictation streaming 60 Hz `AudioTelemetry` frames
+- **WHEN** `vtot-telemetry-pump` dispatches frames to subscribed channels
+- **THEN** it SHALL inspect atomic visibility state rather than invoking `WebviewWindow::is_visible()` on the UI main thread.
+
+### Requirement: Non-Spinning FFI Event Dispatch & Safe Drop Cleanup
+`VoiceEngineHandle` in `crates/voice-ffi` SHALL dispatch pipeline telemetry and events via blocking `crossbeam_channel::select!` (zero idle timer spin) and implement `Drop` to terminate and join its event pump thread cleanly.
+
+#### Scenario: Dropping `VoiceEngineHandle` Leaks Zero Threads
+- **GIVEN** a `VoiceEngineHandle` constructed over `CorePipeline`
+- **WHEN** the handle is dropped without an explicit `shutdown()` call
+- **THEN** its background event pump thread SHALL terminate and join cleanly without spinning.
+
+### Requirement: Formatting Preview & Autostart Tauri Commands
+The desktop IPC contract SHALL expose `preview_postproc`, `get_autostart_enabled`, and `set_autostart_enabled` commands with strict TypeScript DTO mirrors and backwards-compatible `config.json` defaults for all new typography and decoding settings.
+
+#### Scenario: Existing v2 Configuration Migrates Seamlessly With New Defaults
+- **GIVEN** an existing `~/.config/btype/config.json` saved by v1.0.0 without new typography or decode-profile keys
+- **WHEN** Btype v1.1.0 loads the configuration
+- **THEN** deserialization SHALL preserve all existing user preferences and populate every new typography and decode-profile field with safe defaults.

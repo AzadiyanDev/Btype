@@ -1,5 +1,20 @@
 import type { UiLanguage } from './types';
 
+// Cached Intl formatters to avoid per-row construction overhead in virtualized History lists
+const TIME_SHORT_FMT = new Intl.DateTimeFormat(undefined, {
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false,
+});
+
+const EN_DATE_SHORT_FMT = new Intl.DateTimeFormat();
+
+const FA_DATE_SHORT_FMT = new Intl.DateTimeFormat('fa-IR', {
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+});
+
 export interface StudioStrings {
   nav: {
     studio: string;
@@ -29,6 +44,14 @@ export interface StudioStrings {
     latencyTitle: string;
     transcriptTitle: string;
     wordsCount: (n: number) => string;
+    charsCount: (n: number) => string;
+    wpmBadge: (wpm: number) => string;
+    format: string;
+    formatting: string;
+    formattedToast: string;
+    formattedNoChangesToast: string;
+    formatFailedToast: string;
+    writingStyleCycleTitle: (styleName: string) => string;
     edit: string;
     done: string;
     copy: string;
@@ -49,6 +72,12 @@ export interface StudioStrings {
     auto_type: { label: string; desc: string };
     clipboard_safe: { label: string; desc: string };
     overlay_only: { label: string; desc: string };
+  };
+  writingStyles: {
+    standard: { label: string; desc: string };
+    formal: { label: string; desc: string };
+    casual: { label: string; desc: string };
+    code: { label: string; desc: string };
   };
   history: {
     title: string;
@@ -105,6 +134,10 @@ export interface StudioStrings {
     rnnoiseBypassed: string;
     soundCuesTitle: string;
     soundCuesDesc: string;
+    writingProfileSection: string;
+    writingStyleTitle: string;
+    writingStyleDesc: string;
+    writingStyleAppliedToast: (name: string) => string;
     languageSection: string;
     defaultLang: string;
     defaultLangDesc: string;
@@ -116,10 +149,27 @@ export interface StudioStrings {
     numeralNative: string;
     numeralPersian: string;
     numeralAscii: string;
+    persianTypographySection: string;
     zwnjTitle: string;
     zwnjPreviewLabel: string;
     zwnjAstTitle: string;
     zwnjAstDesc: string;
+    persianCompoundsTitle: string;
+    persianCompoundsDesc: string;
+    persianPunctTitle: string;
+    persianPunctDesc: string;
+    codeOverrideNote: string;
+    englishEditorialSection: string;
+    autoCapTitle: string;
+    autoCapDesc: string;
+    contractionsTitle: string;
+    contractionsDesc: string;
+    techVocabTitle: string;
+    techVocabDesc: string;
+    autoEndPunctTitle: string;
+    autoEndPunctDesc: string;
+    fillerCleanupTitle: string;
+    fillerCleanupDesc: string;
     voiceCmdTitle: string;
     voiceCmdDesc: string;
     voiceCmdShowRef: string;
@@ -127,6 +177,22 @@ export interface StudioStrings {
     voiceCmdSpokenCol: string;
     voiceCmdOutputCol: string;
     voiceCmdEscapeNote: string;
+    voiceCmdGroupPunct: string;
+    voiceCmdGroupQuotes: string;
+    voiceCmdGroupStructure: string;
+    voiceCmdCountLabel: (n: number) => string;
+    sandboxSection: string;
+    sandboxInputLabel: string;
+    sandboxOutputLabel: string;
+    sandboxPlaceholder: string;
+    sandboxPresetBilingual: string;
+    sandboxPresetPersian: string;
+    sandboxPresetEnglish: string;
+    sandboxPresetCommands: string;
+    sandboxCommandsApplied: (n: number) => string;
+    sandboxEmptyOutput: string;
+    sandboxCopyOutput: string;
+    sandboxCopied: string;
     replacementsSection: string;
     replacementsDesc: string;
     replacementFromPlaceholder: string;
@@ -134,6 +200,17 @@ export interface StudioStrings {
     replacementAdd: string;
     replacementEmpty: string;
     replacementRemove: string;
+    starterPacksLabel: string;
+    packPersianTech: string;
+    packPersianFormal: string;
+    packEnglishDev: string;
+    packAddedToast: (added: number, packName: string) => string;
+    dictExport: string;
+    dictImport: string;
+    dictExportedToast: (count: number) => string;
+    dictImportedToast: (added: number, total: number) => string;
+    dictImportInvalidToast: string;
+    dictEmptyExportToast: string;
   };
   overlay: {
     title: string;
@@ -230,7 +307,17 @@ export interface StudioStrings {
     languageDesc: string;
     startInTrayTitle: string;
     startInTrayDesc: string;
+    autostartTitle: string;
+    autostartDesc: string;
+    autostartEnabledToast: string;
+    autostartDisabledToast: string;
+    autostartFailedToast: string;
     performanceSection: string;
+    decodeProfileTitle: string;
+    decodeProfileDesc: string;
+    decodeFastest: string;
+    decodeBalanced: string;
+    decodeHighestAccuracy: string;
     cpuProfileTitle: string;
     cpuProfileDesc: string;
     cpuAuto: string;
@@ -244,6 +331,16 @@ export interface StudioStrings {
     retentionDesc: string;
     retentionForever: string;
     retentionDays: (d: number) => string;
+    backupSection: string;
+    exportSettingsTitle: string;
+    exportSettingsDesc: string;
+    exportSettingsBtn: string;
+    importSettingsTitle: string;
+    importSettingsDesc: string;
+    importSettingsBtn: string;
+    exportSettingsToast: string;
+    importSettingsToast: string;
+    importSettingsInvalidToast: string;
     dangerSection: string;
     clearHistoryTitle: string;
     clearHistoryDesc: string;
@@ -296,6 +393,15 @@ const EN: StudioStrings = {
     latencyTitle: 'Audio-to-draft latency',
     transcriptTitle: 'Transcript',
     wordsCount: (n) => `${n} ${n === 1 ? 'word' : 'words'}`,
+    charsCount: (n) => `${n} ${n === 1 ? 'char' : 'chars'}`,
+    wpmBadge: (wpm) => `${wpm} WPM`,
+    format: 'Format',
+    formatting: 'Formatting',
+    formattedToast: 'Transcript formatted with active writing rules',
+    formattedNoChangesToast: 'Transcript is already formatted',
+    formatFailedToast: 'Unable to format transcript',
+    writingStyleCycleTitle: (styleName) =>
+      `Writing style: ${styleName} (click to switch)`,
     edit: 'Edit',
     done: 'Done',
     copy: 'Copy',
@@ -324,6 +430,24 @@ const EN: StudioStrings = {
     overlay_only: {
       label: 'Overlay-Only',
       desc: 'Streams into the overlay and Studio without typing externally',
+    },
+  },
+  writingStyles: {
+    standard: {
+      label: 'Standard',
+      desc: 'Balanced ZWNJ, compounds & casing',
+    },
+    formal: {
+      label: 'Formal',
+      desc: 'End punctuation & filler cleanup',
+    },
+    casual: {
+      label: 'Casual',
+      desc: 'Natural flow without auto-caps',
+    },
+    code: {
+      label: 'Code',
+      desc: 'ASCII digits, punctuation & tech terms',
     },
   },
   history: {
@@ -381,6 +505,10 @@ const EN: StudioStrings = {
     rnnoiseBypassed: 'Auto-bypassed (< 24 kHz mic)',
     soundCuesTitle: 'Start & stop sound cues',
     soundCuesDesc: 'Subtle acoustic tap when dictation begins or finishes',
+    writingProfileSection: 'Writing profile & language',
+    writingStyleTitle: 'Writing style profile',
+    writingStyleDesc: 'Applies recommended Persian and English rules — every switch below stays customizable',
+    writingStyleAppliedToast: (name) => `${name} writing style applied`,
     languageSection: 'Language & Persian typography',
     defaultLang: 'Dictation language',
     defaultLangDesc: 'Default script priority for live recognition',
@@ -392,24 +520,75 @@ const EN: StudioStrings = {
     numeralNative: 'Native',
     numeralPersian: 'Persian (۰–۹)',
     numeralAscii: 'Latin (0–9)',
+    persianTypographySection: 'Persian typography rules',
     zwnjTitle: 'Persian half-space (ZWNJ)',
     zwnjPreviewLabel: 'Preview',
     zwnjAstTitle: 'Half-space before «است» after silent ه',
     zwnjAstDesc: 'Applies to silent-ه endings while preserving words like ماه است',
+    persianCompoundsTitle: 'Smart Persian compounds',
+    persianCompoundsDesc: 'Joins Academy & technical compounds cleanly with ZWNJ',
+    persianPunctTitle: 'Persian punctuation localization',
+    persianPunctDesc: 'Converts Latin , ; ? to Persian ، ؛ ؟ inside Persian clauses',
+    codeOverrideNote: 'ASCII in Code style',
+    englishEditorialSection: 'English & editorial polish',
+    autoCapTitle: 'Auto-capitalization',
+    autoCapDesc: 'Capitalizes sentence starts, new lines & pronoun “I”; preserves iPhone, macOS & URLs',
+    contractionsTitle: 'English contractions repair',
+    contractionsDesc: 'Restores missing apostrophes in unambiguous contractions',
+    techVocabTitle: 'Technical vocabulary casing',
+    techVocabDesc: 'Applies canonical casing to developer and platform names',
+    autoEndPunctTitle: 'Smart end-of-sentence punctuation',
+    autoEndPunctDesc: 'Appends . , ؟ , or ? when a sentence finishes using Persian & English question detection',
+    fillerCleanupTitle: 'Filler & stutter cleanup',
+    fillerCleanupDesc: 'Removes um, uh, اممم and accidental stutters while preserving کم کم & رفته رفته',
     voiceCmdTitle: 'Voice punctuation & commands',
-    voiceCmdDesc: 'Converts spoken punctuation and line breaks automatically',
+    voiceCmdDesc: 'Converts spoken punctuation, brackets, lists, and line breaks automatically',
     voiceCmdShowRef: 'View commands',
     voiceCmdHideRef: 'Hide commands',
     voiceCmdSpokenCol: 'Spoken phrase',
     voiceCmdOutputCol: 'Result',
     voiceCmdEscapeNote: 'Say «کلمه …» or “literal …” before any command word to type it literally',
-    replacementsSection: 'Custom replacements',
-    replacementsDesc: 'Automatically replace frequently misheard names or technical terms',
+    voiceCmdGroupPunct: 'Punctuation',
+    voiceCmdGroupQuotes: 'Quotes & brackets',
+    voiceCmdGroupStructure: 'Structure & lists',
+    voiceCmdCountLabel: (n) => `${n} commands`,
+    sandboxSection: 'Live formatting sandbox',
+    sandboxInputLabel: 'Sample input',
+    sandboxOutputLabel: 'Live engine output',
+    sandboxPlaceholder: 'Type or paste Persian or English text to test active formatting rules…',
+    sandboxPresetBilingual: 'Bilingual',
+    sandboxPresetPersian: 'Persian',
+    sandboxPresetEnglish: 'English',
+    sandboxPresetCommands: 'Voice Commands',
+    sandboxCommandsApplied: (n) =>
+      `${n} ${n === 1 ? 'command' : 'commands'} applied`,
+    sandboxEmptyOutput: 'Formatted output appears here in real time',
+    sandboxCopyOutput: 'Copy output',
+    sandboxCopied: 'Copied',
+    replacementsSection: 'Custom replacements & snippets',
+    replacementsDesc: 'Automatically replace frequently misheard names, terms, or shortcuts',
     replacementFromPlaceholder: 'Spoken phrase (e.g. گیت هاب)',
     replacementToPlaceholder: 'Replace with (e.g. GitHub)',
     replacementAdd: 'Add',
     replacementEmpty: 'No custom replacements configured yet',
     replacementRemove: 'Remove rule',
+    starterPacksLabel: 'Starter packs',
+    packPersianTech: 'Persian Tech',
+    packPersianFormal: 'Persian Formal',
+    packEnglishDev: 'English Dev',
+    packAddedToast: (added, packName) =>
+      added > 0
+        ? `Added ${added} ${added === 1 ? 'rule' : 'rules'} from ${packName}`
+        : `All ${packName} rules are already in your dictionary`,
+    dictExport: 'Export JSON',
+    dictImport: 'Import JSON',
+    dictExportedToast: (count) =>
+      `Exported ${count} replacement ${count === 1 ? 'rule' : 'rules'}`,
+    dictImportedToast: (added, total) =>
+      `Imported ${added} new ${added === 1 ? 'rule' : 'rules'} (${total} total)`,
+    dictImportInvalidToast:
+      'Invalid dictionary JSON — expected an array of { from, to } rules',
+    dictEmptyExportToast: 'Add at least one replacement rule before exporting',
   },
   overlay: {
     title: 'Overlay',
@@ -513,7 +692,17 @@ const EN: StudioStrings = {
     languageDesc: 'Switch Studio chrome between English and Persian (RTL)',
     startInTrayTitle: 'Start minimized to tray',
     startInTrayDesc: 'Launch silently in the system tray without opening the Studio window',
+    autostartTitle: 'Launch at system login',
+    autostartDesc: 'Starts Btype automatically in the background when you sign in',
+    autostartEnabledToast: 'Launch at login enabled',
+    autostartDisabledToast: 'Launch at login disabled',
+    autostartFailedToast: 'Failed to update system autostart entry',
     performanceSection: 'Performance',
+    decodeProfileTitle: 'Decoding accuracy & speed',
+    decodeProfileDesc: 'Higher beam widths improve ambiguous words at a slight CPU cost',
+    decodeFastest: 'Fastest · 1x',
+    decodeBalanced: 'Balanced · 2x',
+    decodeHighestAccuracy: 'Max Accuracy · 4x',
     cpuProfileTitle: 'Processing threads',
     cpuProfileDesc: 'Balance recognition speed against background CPU usage',
     cpuAuto: 'Auto',
@@ -527,6 +716,16 @@ const EN: StudioStrings = {
     retentionDesc: 'Remove transcripts older than the selected period',
     retentionForever: 'Keep forever',
     retentionDays: (d) => `After ${d} days`,
+    backupSection: 'Backup & portability',
+    exportSettingsTitle: 'Export settings (JSON)',
+    exportSettingsDesc: 'Save all audio, typography, overlay, shortcut, and dictionary preferences to a file',
+    exportSettingsBtn: 'Export JSON',
+    importSettingsTitle: 'Import settings (JSON)',
+    importSettingsDesc: 'Load a previously exported Btype configuration file and apply it safely',
+    importSettingsBtn: 'Import JSON',
+    exportSettingsToast: 'Settings exported as JSON',
+    importSettingsToast: 'Settings imported and applied',
+    importSettingsInvalidToast: 'Invalid settings file — please select a valid Btype JSON export',
     dangerSection: 'Data & reset',
     clearHistoryTitle: 'Clear all history',
     clearHistoryDesc: 'Permanently delete every saved transcript on this device',
@@ -552,13 +751,8 @@ const EN: StudioStrings = {
       const rem = sec % 60;
       return `${m}m ${rem}s`;
     },
-    formatTimeShort: (ms) =>
-      new Date(ms).toLocaleTimeString([], {
-        hour: '2-digit',
-        minute: '2-digit',
-        hour12: false,
-      }),
-    formatDateShort: (ms) => new Date(ms).toLocaleDateString(),
+    formatTimeShort: (ms) => TIME_SHORT_FMT.format(ms),
+    formatDateShort: (ms) => EN_DATE_SHORT_FMT.format(ms),
   },
 };
 
@@ -597,6 +791,15 @@ const FA: StudioStrings = {
     latencyTitle: 'تاخیر تبدیل گفتار',
     transcriptTitle: 'متن زنده',
     wordsCount: (n) => `${toFaDigits(n)} واژه`,
+    charsCount: (n) => `${toFaDigits(n)} نویسه`,
+    wpmBadge: (wpm) => `${toFaDigits(wpm)} واژه/دقیقه`,
+    format: 'ویرایش خودکار',
+    formatting: 'در حال پردازش',
+    formattedToast: 'متن با قواعد نگارش فعال مرتب شد',
+    formattedNoChangesToast: 'متن از قبل مرتب و استاندارد است',
+    formatFailedToast: 'ویرایش خودکار متن ناموفق بود',
+    writingStyleCycleTitle: (styleName) =>
+      `سبک نگارش: ${styleName} (کلیک برای تغییر)`,
     edit: 'ویرایش',
     done: 'تایید',
     copy: 'کپی',
@@ -625,6 +828,24 @@ const FA: StudioStrings = {
     overlay_only: {
       label: 'فقط نمایش',
       desc: 'متن را فقط در حلقه شناور و استودیو نمایش می‌دهد',
+    },
+  },
+  writingStyles: {
+    standard: {
+      label: 'استاندارد',
+      desc: 'نیم‌فاصله، ترکیب‌ها و حروف استاندارد',
+    },
+    formal: {
+      label: 'رسمی',
+      desc: 'نقطه‌گذاری خودکار و حذف تکیه‌کلام',
+    },
+    casual: {
+      label: 'محاوره‌ای',
+      desc: 'جریان طبیعی بدون بزرگ‌نویسی اجباری',
+    },
+    code: {
+      label: 'کدنویسی',
+      desc: 'ارقام و علائم لاتین و اصطلاحات فنی',
     },
   },
   history: {
@@ -682,6 +903,10 @@ const FA: StudioStrings = {
     rnnoiseBypassed: 'غیرفعال خودکار (میکروفون زیر ۲۴ کیلوهرتز)',
     soundCuesTitle: 'صدای شروع و پایان',
     soundCuesDesc: 'پخش صدای ملایم هنگام آغاز یا پایان دیکته',
+    writingProfileSection: 'سبک نگارش و زبان',
+    writingStyleTitle: 'پروفایل سبک نگارش',
+    writingStyleDesc: 'قواعد پیشنهادی فارسی و انگلیسی را اعمال می‌کند؛ همه گزینه‌های زیر همچنان قابل تنظیم‌اند',
+    writingStyleAppliedToast: (name) => `سبک نگارش «${name}» اعمال شد`,
     languageSection: 'زبان و نگارش فارسی',
     defaultLang: 'زبان دیکته',
     defaultLangDesc: 'اولویت خط و زبان هنگام تشخیص گفتار',
@@ -693,24 +918,73 @@ const FA: StudioStrings = {
     numeralNative: 'پیش‌فرض',
     numeralPersian: 'فارسی (۰–۹)',
     numeralAscii: 'لاتین (0–9)',
+    persianTypographySection: 'قواعد نگارش فارسی',
     zwnjTitle: 'اصلاح نیم‌فاصله فارسی',
     zwnjPreviewLabel: 'پیش‌نمایش',
     zwnjAstTitle: 'نیم‌فاصله پیش از «است» پس از ه غیرملفوظ',
     zwnjAstDesc: 'واژه‌هایی مانند «ماه است» و «راه است» بدون تغییر می‌مانند',
+    persianCompoundsTitle: 'ترکیب‌های هوشمند فارسی',
+    persianCompoundsDesc: 'واژه‌های مرکب فرهنگستانی و فنی را با نیم‌فاصله استاندارد می‌نویسد',
+    persianPunctTitle: 'بومی‌سازی علائم نگارشی فارسی',
+    persianPunctDesc: 'علائم , ; ? را در بافت فارسی به ، ؛ ؟ تبدیل می‌کند',
+    codeOverrideNote: 'لاتین در سبک کدنویسی',
+    englishEditorialSection: 'قواعد انگلیسی و ویراستاری حرفه‌ای',
+    autoCapTitle: 'بزرگ‌نویسی خودکار انگلیسی',
+    autoCapDesc: 'ابتدای جملات، خطوط جدید و ضمیر I را بزرگ می‌کند؛ نام‌هایی مانند iPhone، macOS و نشانی‌ها حفظ می‌شوند',
+    contractionsTitle: 'اصلاح مخفف‌های انگلیسی',
+    contractionsDesc: 'آپاستروف‌های جاافتاده در مخفف‌های انگلیسی را خودکار اصلاح می‌کند',
+    techVocabTitle: 'نگارش استاندارد اصطلاحات فنی',
+    techVocabDesc: 'املای دقیق نام ابزارها و فناوری‌های نرم‌افزاری را اعمال می‌کند',
+    autoEndPunctTitle: 'نقطه‌گذاری هوشمند پایان جمله',
+    autoEndPunctDesc: 'در پایان جمله با تشخیص پرسشی بودن عبارت فارسی یا انگلیسی، علامت . یا ؟ یا ? می‌گذارد',
+    fillerCleanupTitle: 'حذف تکیه‌کلام و تکرار ناخواسته',
+    fillerCleanupDesc: 'تکیه‌کلام‌هایی مانند um، uh، اممم و تکرارهای ناخواسته را حذف و تکرارهای اصیل مانند «کم کم» و «رفته رفته» را حفظ می‌کند',
     voiceCmdTitle: 'علائم نگارشی و دستورهای صوتی',
-    voiceCmdDesc: 'تبدیل خودکار «نقطه»، «ویرگول» و «خط جدید» هنگام گفتار',
+    voiceCmdDesc: 'تبدیل خودکار علائم نگارشی، پرانتزها، فهرست‌ها و خطوط جدید هنگام گفتار',
     voiceCmdShowRef: 'مشاهده دستورها',
     voiceCmdHideRef: 'بستن فهرست',
     voiceCmdSpokenCol: 'عبارت گفتاری',
     voiceCmdOutputCol: 'خروجی',
     voiceCmdEscapeNote: 'برای نوشتن خود واژه، پیش از آن «کلمه …» یا “literal …” بگویید',
-    replacementsSection: 'جایگزینی واژه‌های سفارشی',
-    replacementsDesc: 'اصلاح خودکار نام‌های خاص یا اصطلاحات فنی پس از تشخیص گفتار',
+    voiceCmdGroupPunct: 'علائم نگارشی',
+    voiceCmdGroupQuotes: 'گیومه و پرانتزها',
+    voiceCmdGroupStructure: 'ساختار و فهرست',
+    voiceCmdCountLabel: (n) => `${toFaDigits(n)} دستور`,
+    sandboxSection: 'تست زنده قواعد نگارش',
+    sandboxInputLabel: 'متن ورودی آزمایشی',
+    sandboxOutputLabel: 'خروجی زنده موتور نگارش',
+    sandboxPlaceholder: 'متن فارسی یا انگلیسی بنویسید تا خروجی قواعد نگارش فعال را زنده ببینید…',
+    sandboxPresetBilingual: 'دوزبانه',
+    sandboxPresetPersian: 'فارسی',
+    sandboxPresetEnglish: 'انگلیسی',
+    sandboxPresetCommands: 'دستور صوتی',
+    sandboxCommandsApplied: (n) => `${toFaDigits(n)} دستور اعمال شد`,
+    sandboxEmptyOutput: 'خروجی ویرایش‌شده به‌صورت زنده اینجا نمایش داده می‌شود',
+    sandboxCopyOutput: 'کپی خروجی',
+    sandboxCopied: 'کپی شد',
+    replacementsSection: 'جایگزینی واژه‌ها و میانبرهای متنی',
+    replacementsDesc: 'اصلاح خودکار نام‌های خاص، اصطلاحات فنی و عبارت‌های پرتکرار',
     replacementFromPlaceholder: 'عبارت گفته‌شده (مثلاً گیت هاب)',
     replacementToPlaceholder: 'جایگزین (مثلاً GitHub)',
     replacementAdd: 'افزودن',
     replacementEmpty: 'هنوز قانون جایگزینی ثبت نشده است',
     replacementRemove: 'حذف قانون',
+    starterPacksLabel: 'بسته‌های آماده',
+    packPersianTech: 'فنی فارسی',
+    packPersianFormal: 'اداری و رسمی فارسی',
+    packEnglishDev: 'توسعه‌دهنده انگلیسی',
+    packAddedToast: (added, packName) =>
+      added > 0
+        ? `${toFaDigits(added)} قانون از بسته «${packName}» اضافه شد`
+        : `همه قوانین بسته «${packName}» از قبل در فهرست شما هستند`,
+    dictExport: 'خروجی JSON',
+    dictImport: 'ورودی JSON',
+    dictExportedToast: (count) => `${toFaDigits(count)} قانون جایگزینی ذخیره شد`,
+    dictImportedToast: (added, total) =>
+      `${toFaDigits(added)} قانون جدید وارد شد (مجموع ${toFaDigits(total)} قانون)`,
+    dictImportInvalidToast:
+      'فایل JSON معتبر نیست — آرایه‌ای از قوانین { from, to } مورد انتظار است',
+    dictEmptyExportToast: 'پیش از خروجی گرفتن دست‌کم یک قانون اضافه کنید',
   },
   overlay: {
     title: 'حلقه شناور',
@@ -814,7 +1088,17 @@ const FA: StudioStrings = {
     languageDesc: 'تغییر زبان منوها و راست‌به‌چپ کامل محیط استودیو',
     startInTrayTitle: 'اجرای بی‌صدا در سینی سیستم',
     startInTrayDesc: 'هنگام اجرا فقط در سینی سیستم فعال شود و پنجره استودیو باز نشود',
+    autostartTitle: 'اجرای خودکار هنگام ورود به سیستم',
+    autostartDesc: 'هنگام ورود به سیستم‌عامل، Btype را به‌صورت خودکار در پس‌زمینه اجرا می‌کند',
+    autostartEnabledToast: 'اجرای خودکار هنگام ورود فعال شد',
+    autostartDisabledToast: 'اجرای خودکار هنگام ورود غیرفعال شد',
+    autostartFailedToast: 'به‌روزرسانی اجرای خودکار سیستم‌عامل ناموفق بود',
     performanceSection: 'کارایی',
+    decodeProfileTitle: 'دقت و سرعت بازگشایی گفتار',
+    decodeProfileDesc: 'عرض جستجوی بالاتر دقت واژه‌های مبهم را با کمی مصرف بیشتر پردازنده افزایش می‌دهد',
+    decodeFastest: 'سریع‌ترین · ۱x',
+    decodeBalanced: 'متعادل · ۲x',
+    decodeHighestAccuracy: 'بیشترین دقت · ۴x',
     cpuProfileTitle: 'رشته‌های پردازش',
     cpuProfileDesc: 'توازن میان سرعت تشخیص گفتار و مصرف پردازنده',
     cpuAuto: 'خودکار',
@@ -828,6 +1112,16 @@ const FA: StudioStrings = {
     retentionDesc: 'حذف خودکار متن‌های قدیمی‌تر از بازه انتخابی',
     retentionForever: 'نگهداری همیشگی',
     retentionDays: (d) => `پس از ${toFaDigits(d)} روز`,
+    backupSection: 'پشتیبان‌گیری و انتقال تنظیمات',
+    exportSettingsTitle: 'خروجی تنظیمات (JSON)',
+    exportSettingsDesc: 'ذخیره تمامی تنظیمات صدا، نگارش، حلقه شناور، میانبرها و واژه‌نامه در یک فایل',
+    exportSettingsBtn: 'خروجی JSON',
+    importSettingsTitle: 'بازیابی تنظیمات (JSON)',
+    importSettingsDesc: 'بارگذاری و اعمال ایمن فایل تنظیمات ذخیره‌شده Btype',
+    importSettingsBtn: 'ورودی JSON',
+    exportSettingsToast: 'فایل تنظیمات JSON ذخیره شد',
+    importSettingsToast: 'تنظیمات با موفقیت وارد و اعمال شد',
+    importSettingsInvalidToast: 'فایل تنظیمات معتبر نیست — لطفاً یک خروجی JSON معتبر Btype انتخاب کنید',
     dangerSection: 'داده‌ها و بازنشانی',
     clearHistoryTitle: 'پاک کردن کل تاریخچه',
     clearHistoryDesc: 'تمامی متن‌های ذخیره‌شده روی این دستگاه برای همیشه حذف می‌شوند',
@@ -853,20 +1147,8 @@ const FA: StudioStrings = {
       const rem = sec % 60;
       return `${toFaDigits(m)} دقیقه و ${toFaDigits(rem)} ثانیه`;
     },
-    formatTimeShort: (ms) =>
-      toFaDigits(
-        new Date(ms).toLocaleTimeString([], {
-          hour: '2-digit',
-          minute: '2-digit',
-          hour12: false,
-        }),
-      ),
-    formatDateShort: (ms) =>
-      new Intl.DateTimeFormat('fa-IR', {
-        year: 'numeric',
-        month: '2-digit',
-        day: '2-digit',
-      }).format(new Date(ms)),
+    formatTimeShort: (ms) => toFaDigits(TIME_SHORT_FMT.format(ms)),
+    formatDateShort: (ms) => FA_DATE_SHORT_FMT.format(ms),
   },
 };
 
