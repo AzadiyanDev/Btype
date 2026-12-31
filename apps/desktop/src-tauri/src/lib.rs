@@ -7,6 +7,7 @@ pub mod hotkeys;
 pub mod injector;
 pub mod models;
 pub mod tray;
+pub mod updater;
 
 use crate::commands::{DictationSource, EngineStatusDto};
 use crate::config::{
@@ -463,7 +464,12 @@ impl AppState {
                 .prune_older_than_days(updated.history.retention_days);
         }
         if shortcuts_changed {
-            let _ = hotkeys::register_shortcuts(app, &updated.shortcuts);
+            let status = hotkeys::register_shortcuts(app, &updated.shortcuts);
+            if !status.registered {
+                if let Some(err) = &status.error {
+                    eprintln!("[btype] shortcut registration warning: {err}");
+                }
+            }
         }
         if overlay_geometry_changed {
             if self.overlay_visible.load(Ordering::Acquire) {
@@ -497,7 +503,7 @@ impl AppState {
         self.pipeline
             .update_postproc_config(defaults.stt.to_postproc_config());
         self.sync_engine_for_language(&defaults.stt.language_mode, defaults.stt.threads as usize);
-        let _ = hotkeys::register_shortcuts(app, &defaults.shortcuts);
+        let _status = hotkeys::register_shortcuts(app, &defaults.shortcuts);
         if self.overlay_visible.load(Ordering::Acquire) {
             if let Some(overlay) = app.get_webview_window("overlay") {
                 apply_overlay_geometry(&overlay, &defaults.overlay);
@@ -554,7 +560,7 @@ impl AppState {
 
         if unlocked {
             let cfg = self.current_config();
-            self.show_overlay(&overlay, &cfg.overlay, true);
+            self.show_overlay(app, &overlay, &cfg.overlay, true);
             let _ = app.emit(
                 EVENT_OVERLAY_LIFECYCLE,
                 OverlayLifecyclePayload { action: "appear" },
@@ -608,23 +614,64 @@ impl AppState {
         }
     }
 
-    fn show_overlay(&self, overlay: &WebviewWindow, cfg: &OverlaySettings, drag_unlocked: bool) {
-        self.overlay_hide_epoch.fetch_add(1, Ordering::AcqRel);
-        if self.overlay_geometry_dirty.swap(false, Ordering::AcqRel) {
-            apply_overlay_geometry(overlay, cfg);
-        }
+    fn show_overlay(
+        &self,
+        app: &AppHandle,
+        overlay: &WebviewWindow,
+        cfg: &OverlaySettings,
+        drag_unlocked: bool,
+    ) {
+        let epoch = self.overlay_hide_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        // Always apply size & anchor BEFORE `show()`, and immediately re-assert anchor AFTER
+        // `show()` so Mutter/GNOME XWayland never resets a hidden window to screen center.
+        self.overlay_geometry_dirty.store(false, Ordering::Release);
+        apply_overlay_geometry(overlay, cfg);
         // GTK creates the native GDK window on first show. Tao's click-through
         // handler needs that window, so queue it after show, never during setup.
         if overlay.show().is_ok() {
             self.overlay_visible.store(true, Ordering::Release);
             let _ = overlay.set_ignore_cursor_events(!drag_unlocked);
+            apply_overlay_position(overlay, cfg);
+
+            // Reinforce anchor once after GTK/Mutter finishes async surface mapping so
+            // center-new-windows placement cannot yank the floating ring to screen center.
+            #[cfg(target_os = "linux")]
+            if !drag_unlocked {
+                let app_clone = app.clone();
+                let cfg_clone = cfg.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    thread::sleep(Duration::from_millis(28));
+                    let state = app_clone.state::<Arc<AppState>>();
+                    if state.overlay_hide_epoch.load(Ordering::Acquire) != epoch
+                        || !state.overlay_visible.load(Ordering::Acquire)
+                        || state.overlay_drag_unlocked.load(Ordering::Acquire)
+                    {
+                        return;
+                    }
+                    let app_main = app_clone.clone();
+                    let _ = app_clone.run_on_main_thread(move || {
+                        let st = app_main.state::<Arc<AppState>>();
+                        if st.overlay_hide_epoch.load(Ordering::Acquire) != epoch
+                            || !st.overlay_visible.load(Ordering::Acquire)
+                            || st.overlay_drag_unlocked.load(Ordering::Acquire)
+                        {
+                            return;
+                        }
+                        if let Some(ov) = app_main.get_webview_window("overlay") {
+                            apply_overlay_position(&ov, &cfg_clone);
+                        }
+                    });
+                });
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = (app, epoch);
         }
     }
 
     fn show_overlay_for_dictation(&self, app: &AppHandle, overlay_cfg: &OverlaySettings) {
         if let Some(overlay) = app.get_webview_window("overlay") {
             let unlocked = self.overlay_drag_unlocked.load(Ordering::Acquire);
-            self.show_overlay(&overlay, overlay_cfg, unlocked);
+            self.show_overlay(app, &overlay, overlay_cfg, unlocked);
         }
         let _ = app.emit(
             EVENT_OVERLAY_LIFECYCLE,
@@ -975,8 +1022,7 @@ fn detect_history_language(text: &str, hint: Option<&str>) -> String {
     }
 }
 
-/// Applies logical size, anchor preset (with 48 px safe margin),
-/// and platform focus-safety styles (`WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW` on Windows).
+/// Applies logical size, transparency, platform focus-safety styles, and anchor position.
 fn apply_overlay_geometry(overlay: &WebviewWindow, cfg: &OverlaySettings) {
     let (win_w, win_h) = cfg.logical_window_size();
     let _ = overlay.set_size(LogicalSize::new(win_w, win_h));
@@ -984,6 +1030,14 @@ fn apply_overlay_geometry(overlay: &WebviewWindow, cfg: &OverlaySettings) {
 
     #[cfg(target_os = "windows")]
     apply_windows_overlay_exstyle(overlay);
+
+    apply_overlay_position(overlay, cfg);
+}
+
+/// Computes and sets the overlay window anchor position on the active/primary monitor
+/// with the 48 px safe margin.
+fn apply_overlay_position(overlay: &WebviewWindow, cfg: &OverlaySettings) {
+    let (win_w, win_h) = cfg.logical_window_size();
 
     let monitor = overlay
         .current_monitor()
@@ -1171,9 +1225,12 @@ pub fn run() {
                 Err(err) => eprintln!("[btype] warning: system tray unavailable: {err}"),
             }
 
-            // Register global shortcuts (best-effort on Wayland where CLI socket takes over)
-            if let Err(err) = hotkeys::register_shortcuts(&handle, &initial_cfg.shortcuts) {
-                eprintln!("[btype] warning: {err}");
+            // Register global shortcuts and capture real registration diagnostics.
+            let shortcut_status = hotkeys::register_shortcuts(&handle, &initial_cfg.shortcuts);
+            if !shortcut_status.registered {
+                if let Some(err) = &shortcut_status.error {
+                    eprintln!("[btype] warning: {err}");
+                }
             }
 
             // Start `$XDG_RUNTIME_DIR/btype.sock` listener for `< 5 ms` Wayland compositor shortcuts
@@ -1198,6 +1255,8 @@ pub fn run() {
                     if window.label() == "studio" {
                         state.studio_focused.store(false, Ordering::Release);
                         state.studio_visible.store(false, Ordering::Release);
+                        let cfg = state.current_config();
+                        hotkeys::reset_interactive_modes(app, &cfg.shortcuts);
                     } else if window.label() == "overlay" {
                         state.overlay_visible.store(false, Ordering::Release);
                     }
@@ -1213,6 +1272,8 @@ pub fn run() {
                             state.studio_focused.store(false, Ordering::Release);
                             state.studio_visible.store(false, Ordering::Release);
                             state.unregister_telemetry_channel("studio");
+                            let cfg = state.current_config();
+                            hotkeys::reset_interactive_modes(app, &cfg.shortcuts);
                             let _ = window.destroy();
                         }
                         "overlay" => {
@@ -1256,6 +1317,14 @@ pub fn run() {
             commands::preview_postproc,
             commands::get_autostart_enabled,
             commands::set_autostart_enabled,
+            commands::get_shortcut_status,
+            commands::retry_shortcut_registration,
+            commands::set_shortcut_capture_paused,
+            commands::start_shortcut_test,
+            commands::stop_shortcut_test,
+            commands::get_update_status,
+            commands::check_for_updates,
+            commands::install_update,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build Btype Tauri application");

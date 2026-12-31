@@ -1,4 +1,10 @@
-import { AlertCircle, CheckCircle2, Info, X } from 'lucide-react';
+import {
+  AlertCircle,
+  ArrowUpCircle,
+  CheckCircle2,
+  Info,
+  X,
+} from 'lucide-react';
 import {
   lazy,
   Suspense,
@@ -8,16 +14,24 @@ import {
   useRef,
   useState,
 } from 'react';
+import { Button } from '../components/ui/primitives';
 import { getStrings } from '../shared/i18n';
 import {
+  checkForUpdates,
   getConfig,
   getEngineStatus,
   getPlatformCapabilities,
+  getShortcutStatus,
+  getUpdateStatus,
+  installUpdate,
+  isTauri,
   onConfigUpdated,
   onInjectionNotice,
   onOverlayLifecycle,
+  onShortcutStatus,
   onStateChanged,
   onTranscriptUpdate,
+  onUpdateProgress,
   subscribeTelemetry,
   updateConfig,
 } from '../shared/ipc';
@@ -32,7 +46,11 @@ import {
   type EngineStatus,
   type PipelineState,
   type PlatformCapabilities,
+  type ShortcutStatus,
+  type UpdateInfo,
+  type UpdateProgress,
 } from '../shared/types';
+import { ShortcutSetupModal } from './ShortcutSetupModal';
 import { Sidebar, type StudioTabId } from './Sidebar';
 import { LiveStudioView } from './views/LiveStudioView';
 
@@ -84,12 +102,29 @@ export function StudioApp() {
   const [engineStatus, setEngineStatus] = useState<EngineStatus | null>(null);
   const [platformCaps, setPlatformCaps] =
     useState<PlatformCapabilities | null>(null);
+  const [shortcutStatus, setShortcutStatus] = useState<ShortcutStatus | null>(
+    null,
+  );
+  const [shortcutSetupOpen, setShortcutSetupOpen] = useState(false);
+  const [configLoaded, setConfigLoaded] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(
+    null,
+  );
+  const [updateBusy, setUpdateBusy] = useState<'checking' | 'installing' | null>(
+    null,
+  );
+  const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState<
+    string | null
+  >(null);
   const [pipelineState, setPipelineState] = useState<PipelineState>('idle');
   const [overlayVisible, setOverlayVisible] = useState(false);
   const [toasts, setToasts] = useState<StudioToast[]>([]);
 
   const toastTimersRef = useRef<Map<string, number>>(new Map());
   const prevStateRef = useRef<PipelineState>('idle');
+  const initialSetupCheckedRef = useRef(false);
+  const autoUpdateCheckedRef = useRef(false);
   const soundCuesRef = useRef<boolean>(DEFAULT_APP_CONFIG.audio.soundCuesEnabled);
   const configReqSeqRef = useRef<number>(0);
   const pendingConfigRequestsRef = useRef<number>(0);
@@ -153,7 +188,27 @@ export function StudioApp() {
 
     void getConfig()
       .then((cfg) => {
-        if (mounted) setConfig(cfg);
+        if (!mounted) return;
+        setConfig(cfg);
+        setConfigLoaded(true);
+        if (!initialSetupCheckedRef.current) {
+          initialSetupCheckedRef.current = true;
+          if (!cfg.shortcuts.setupCompleted) {
+            setShortcutSetupOpen(true);
+          }
+        }
+      })
+      .catch(() => {});
+
+    void getShortcutStatus()
+      .then((status) => {
+        if (mounted) setShortcutStatus(status);
+      })
+      .catch(() => {});
+
+    void getUpdateStatus()
+      .then((info) => {
+        if (mounted && info) setUpdateInfo(info);
       })
       .catch(() => {});
 
@@ -240,6 +295,22 @@ export function StudioApp() {
       else unsub();
     });
 
+    void onShortcutStatus((status) => {
+      if (!mounted) return;
+      setShortcutStatus(status);
+    }).then((unsub) => {
+      if (mounted) unsubs.push(unsub);
+      else unsub();
+    });
+
+    void onUpdateProgress((progress) => {
+      if (!mounted) return;
+      setUpdateProgress(progress);
+    }).then((unsub) => {
+      if (mounted) unsubs.push(unsub);
+      else unsub();
+    });
+
     void onInjectionNotice((notice) => {
       if (!mounted) return;
       pushToast(
@@ -320,6 +391,111 @@ export function StudioApp() {
     [handleUpdateConfig],
   );
 
+  const handleCheckUpdates = useCallback(
+    async (silent = false) => {
+      if (updateBusy) return;
+      setUpdateBusy('checking');
+      try {
+        const info = await checkForUpdates();
+        setUpdateInfo(info);
+        if (!silent) {
+          pushToast({
+            tone: info.updateAvailable ? 'info' : 'success',
+            message: info.updateAvailable
+              ? strings.general.updateAvailableTitle(info.latestVersion)
+              : strings.general.upToDateLabel(info.currentVersion),
+          });
+        }
+      } catch (err) {
+        if (!silent) {
+          pushToast({
+            tone: 'warning',
+            message:
+              err instanceof Error
+                ? err.message
+                : strings.general.updateCheckFailedToast,
+          });
+        }
+      } finally {
+        setUpdateBusy(null);
+      }
+    },
+    [pushToast, strings.general, updateBusy],
+  );
+
+  const handleInstallUpdate = useCallback(async () => {
+    if (updateBusy) return;
+    setUpdateBusy('installing');
+    setUpdateProgress({
+      stage: 'downloading',
+      downloadedBytes: 0,
+      totalBytes: updateInfo?.assetSizeBytes ?? 0,
+      percent: 0,
+      message: strings.general.updateStageDownloading(0),
+    });
+    try {
+      const msg = await installUpdate();
+      pushToast({ tone: 'success', message: msg }, 6000);
+    } catch (err) {
+      setUpdateProgress(null);
+      pushToast({
+        tone: 'warning',
+        message:
+          err instanceof Error
+            ? err.message
+            : strings.general.updateInstallFailedToast,
+      });
+    } finally {
+      setUpdateBusy(null);
+    }
+  }, [pushToast, strings.general, updateBusy, updateInfo?.assetSizeBytes]);
+
+  // Silent background update check 3.5 s after startup when `updates.autoCheck` is enabled.
+  useEffect(() => {
+    if (
+      !isTauri() ||
+      !configLoaded ||
+      autoUpdateCheckedRef.current ||
+      !config.updates.autoCheck
+    ) {
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      if (cancelled || autoUpdateCheckedRef.current) return;
+      autoUpdateCheckedRef.current = true;
+      void checkForUpdates()
+        .then((info) => {
+          if (!cancelled) setUpdateInfo(info);
+        })
+        .catch(() => {});
+    }, 3500);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [configLoaded, config.updates.autoCheck]);
+
+  const showUpdateBanner =
+    Boolean(updateInfo?.updateAvailable) &&
+    dismissedUpdateVersion !== updateInfo?.latestVersion;
+
+  const updateStageLabel = useMemo(() => {
+    if (!updateProgress) return '';
+    switch (updateProgress.stage) {
+      case 'downloading':
+        return strings.general.updateStageDownloading(updateProgress.percent);
+      case 'verifying':
+        return strings.general.updateStageVerifying;
+      case 'installing':
+        return strings.general.updateStageInstalling;
+      case 'restarting':
+        return strings.general.updateStageRestarting;
+      default:
+        return updateProgress.message;
+    }
+  }, [updateProgress, strings.general]);
+
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-canvas text-fg">
       <Sidebar
@@ -331,9 +507,68 @@ export function StudioApp() {
       />
 
       <main className="relative flex min-w-0 flex-1 flex-col overflow-hidden bg-canvas">
+        {showUpdateBanner && updateInfo ? (
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-hairline bg-surface px-5 py-2.5">
+            <div className="flex min-w-0 flex-1 items-center gap-2.5">
+              <ArrowUpCircle
+                className="size-4 shrink-0 text-accent"
+                strokeWidth={1.7}
+              />
+              <span className="truncate text-[13px] font-medium text-fg">
+                {updateBusy === 'installing' && updateStageLabel
+                  ? updateStageLabel
+                  : strings.general.updateAvailableTitle(
+                      updateInfo.latestVersion,
+                    )}
+              </span>
+              {updateBusy === 'installing' && updateProgress ? (
+                <div className="h-1.5 w-28 overflow-hidden rounded-full bg-raised">
+                  <div
+                    className="h-full bg-accent transition-[width] duration-150"
+                    style={{ width: `${updateProgress.percent}%` }}
+                  />
+                </div>
+              ) : (
+                <span
+                  dir="ltr"
+                  className="rounded-md border border-hairline bg-raised px-1.5 py-0.5 font-mono-tech text-[11px] text-fg-secondary"
+                >
+                  v{updateInfo.currentVersion} → v{updateInfo.latestVersion}
+                </span>
+              )}
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              <Button
+                variant="primary"
+                size="sm"
+                disabled={updateBusy !== null}
+                onClick={() => void handleInstallUpdate()}
+              >
+                {updateBusy === 'installing'
+                  ? strings.general.updatingBtn
+                  : updateInfo.autoInstallSupported
+                    ? strings.general.updateNowBtn
+                    : strings.general.downloadInstallerBtn}
+              </Button>
+              {updateBusy !== 'installing' ? (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setDismissedUpdateVersion(updateInfo.latestVersion)
+                  }
+                  className="cursor-pointer rounded-md p-1 text-fg-muted transition-colors hover:bg-raised hover:text-fg"
+                  aria-label={strings.common.dismiss}
+                >
+                  <X className="size-3.5" strokeWidth={1.6} />
+                </button>
+              ) : null}
+            </div>
+          </div>
+        ) : null}
+
         <div
           key={activeTab}
-          className="vtot-view-enter flex h-full min-h-0 w-full flex-col overflow-hidden"
+          className="vtot-view-enter flex min-h-0 flex-1 w-full flex-col overflow-hidden"
         >
           {activeTab === 'live' ? (
             <LiveStudioView
@@ -379,8 +614,11 @@ export function StudioApp() {
               <ShortcutsTypingView
                 config={config}
                 platformCaps={platformCaps}
+                shortcutStatus={shortcutStatus}
                 strings={strings}
                 onUpdateConfig={handleUpdateConfigVoid}
+                onShortcutStatusChange={setShortcutStatus}
+                onOpenShortcutSetup={() => setShortcutSetupOpen(true)}
                 onPushToast={pushToast}
               />
             </Suspense>
@@ -389,6 +627,11 @@ export function StudioApp() {
               <GeneralSettingsView
                 config={config}
                 strings={strings}
+                updateInfo={updateInfo}
+                updateProgress={updateProgress}
+                updateBusy={updateBusy}
+                onCheckUpdates={() => void handleCheckUpdates(false)}
+                onInstallUpdate={() => void handleInstallUpdate()}
                 onUpdateConfig={handleUpdateConfig}
                 onConfigReplaced={setConfig}
                 onPushToast={pushToast}
@@ -396,6 +639,19 @@ export function StudioApp() {
             </Suspense>
           )}
         </div>
+
+        {/* First-Launch / On-Demand Shortcut Setup & Live Verification Dialog */}
+        <ShortcutSetupModal
+          open={shortcutSetupOpen}
+          config={config}
+          shortcutStatus={shortcutStatus}
+          platformCaps={platformCaps}
+          strings={strings}
+          onUpdateConfig={handleUpdateConfig}
+          onStatusChange={setShortcutStatus}
+          onPushToast={pushToast}
+          onClose={() => setShortcutSetupOpen(false)}
+        />
 
         {/* Quiet Toast Stack (Logical end-5 bottom-5) */}
         <div

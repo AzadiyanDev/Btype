@@ -1,7 +1,8 @@
 use crate::config::{AppConfig, AppConfigPatch, AudioSettingsPatch};
 use crate::error::AppError;
 use crate::history::{ExportFormat, HistoryItem, HistoryQuery, SaveHistoryItemInput};
-use crate::hotkeys::probe_platform_capabilities;
+use crate::hotkeys::{probe_platform_capabilities, ShortcutStatusDto};
+use crate::updater::UpdateInfoDto;
 use crate::AppState;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -377,4 +378,85 @@ pub async fn get_autostart_enabled() -> Result<bool, AppError> {
 #[tauri::command]
 pub async fn set_autostart_enabled(enabled: bool) -> Result<bool, AppError> {
     run_blocking(move || crate::autostart::set_enabled(enabled)).await
+}
+
+/// 29. Returns live global shortcut registration health, active backend, and remediation hints.
+#[tauri::command]
+pub fn get_shortcut_status() -> ShortcutStatusDto {
+    crate::hotkeys::current_shortcut_status()
+}
+
+/// 30. Re-registers the configured global shortcut and returns fresh registration status.
+#[tauri::command]
+pub async fn retry_shortcut_registration(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<ShortcutStatusDto, AppError> {
+    let state = Arc::clone(&*state);
+    run_blocking(move || {
+        let cfg = state.current_config();
+        Ok(crate::hotkeys::register_shortcuts(&app, &cfg.shortcuts))
+    })
+    .await
+}
+
+/// 31. Temporarily pauses or resumes global shortcut triggers while Studio records a keybind.
+#[tauri::command]
+pub async fn set_shortcut_capture_paused(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    paused: bool,
+) -> Result<(), AppError> {
+    let state = Arc::clone(&*state);
+    run_blocking(move || {
+        let cfg = state.current_config();
+        crate::hotkeys::set_capture_paused_with_app(&app, &cfg.shortcuts, paused);
+        Ok(())
+    })
+    .await
+}
+
+/// 32. Enables real-backend shortcut verification mode (emits `btype://shortcut-test-event`
+/// without opening the microphone) and returns current registration status.
+#[tauri::command]
+pub async fn start_shortcut_test(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<ShortcutStatusDto, AppError> {
+    let token = crate::hotkeys::begin_test_session();
+    let state = Arc::clone(&*state);
+    run_blocking(move || {
+        let cfg = state.current_config();
+        Ok(crate::hotkeys::start_test_session_if_current(
+            &app,
+            &cfg.shortcuts,
+            token,
+        ))
+    })
+    .await
+}
+
+/// 33. Exits shortcut verification mode and restores normal dictation dispatch.
+#[tauri::command]
+pub fn stop_shortcut_test() -> Result<(), AppError> {
+    crate::hotkeys::stop_test_mode();
+    Ok(())
+}
+
+/// 34. Returns the cached update-check result from the current session, if any.
+#[tauri::command]
+pub fn get_update_status() -> Option<UpdateInfoDto> {
+    crate::updater::last_update_info()
+}
+
+/// 35. Queries GitHub Releases for a newer Btype version matching this installation type.
+#[tauri::command]
+pub async fn check_for_updates() -> Result<UpdateInfoDto, AppError> {
+    run_blocking(crate::updater::check_for_updates).await
+}
+
+/// 36. Downloads, verifies (SHA-256), installs, and relaunches the latest Btype release.
+#[tauri::command]
+pub async fn install_update(app: AppHandle) -> Result<String, AppError> {
+    run_blocking(move || crate::updater::install_latest_update(&app)).await
 }

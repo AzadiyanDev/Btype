@@ -11,6 +11,7 @@ import { cn } from '../components/ui/cn';
 import { Kbd, Separator } from '../components/ui/primitives';
 import type { StudioStrings } from '../shared/i18n';
 import { isTauri } from '../shared/ipc';
+import { formatShortcutLabel } from '../shared/shortcutKeys';
 import type { AppConfig, PipelineState } from '../shared/types';
 
 export type StudioTabId =
@@ -58,8 +59,7 @@ export function Sidebar({
   const rawBinding =
     (isHoldMode && config.shortcuts.pushToTalk) ||
     config.shortcuts.toggleDictation;
-  const shortcutLabel =
-    rawBinding === 'AltRight' ? strings.shortcuts.rightAlt : rawBinding;
+  const shortcutLabel = formatShortcutLabel(rawBinding, strings);
 
   const statusDotClass =
     pipelineState === 'error'

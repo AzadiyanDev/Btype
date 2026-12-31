@@ -157,3 +157,69 @@ Studio SHALL expose writing style profiles, grouped Persian and English typograp
 - **GIVEN** the user toggles Launch at Login in General settings on Linux or Windows
 - **WHEN** `set_autostart_enabled` executes
 - **THEN** the backend SHALL create or remove the native user-level autostart entry (`~/.config/autostart/btype.desktop` on Linux or `HKCU\...\Run\Btype` on Windows) without requiring administrator privileges.
+
+### Requirement: Generalized Cross-Platform Global Shortcut Registration & Live Diagnostics
+The desktop backend SHALL register and verify user-configured Toggle and Push-to-Talk global shortcuts (modifier+key combos and standalone keys like `AltRight`, `ControlRight`, `ShiftRight`, `CapsLock`, `F1`–`F12`) across Linux (Wayland & X11) and Windows without silently discarding failures. Linux SHALL use generalized `evdev` bitmap monitoring on Wayland and for standalone keys; Windows SHALL pair `RegisterHotKey` with targeted `GetAsyncKeyState` polling (zero `WH_KEYBOARD_LL` hooks), surfacing real status via `ShortcutStatusDto`.
+
+#### Scenario: User Configures Custom Combo on Linux Wayland
+- **GIVEN** Btype is running on Linux Wayland with readable `/dev/input` keyboard access
+- **WHEN** the user sets Toggle dictation to `Ctrl+Shift+Space` (or Push-to-Talk to `ControlRight`)
+- **THEN** the generalized `evdev` monitor SHALL register the binding without requiring `AltRight`
+- **AND** `get_shortcut_status` SHALL report `registered: true` with `backend: "linux_evdev"`.
+
+#### Scenario: Shortcut Registration Conflict Surfaces Real Error on Windows
+- **GIVEN** Btype is running on Windows and another application already holds `Alt+Space`
+- **WHEN** the user assigns `Alt+Space` as a Toggle shortcut
+- **THEN** the backend SHALL NOT silently swallow the `RegisterHotKey` error
+- **AND** `get_shortcut_status` and `btype://shortcut-status` SHALL report `registered: false` with a clear conflict reason so the UI guides the user to pick another shortcut.
+
+---
+
+### Requirement: First-Launch Shortcut Setup & Live Verification Dialog
+Upon launching Studio when `shortcuts.setupCompleted` is `false`, Studio SHALL display a matte-graphite bilingual (English LTR & Persian RTL) **Shortcut Setup & Live Verification Dialog** that lets the user choose their activation mode (`Push-to-Talk` or `Toggle`), record or select a shortcut while global triggers are paused, and verify it live through the real OS global shortcut engine without starting audio capture.
+
+#### Scenario: First-Launch Shortcut Selection and Live Global Verification
+- **GIVEN** Studio opens for the first time (`shortcuts.setupCompleted === false`)
+- **WHEN** the user selects `Toggle` or `Push-to-Talk`, records a shortcut (or chooses a preset), and activates live verification (`start_shortcut_test`)
+- **THEN** the real OS global shortcut backend SHALL intercept the user's physical key press (and key hold + release for Push-to-Talk) and emit `btype://shortcut-test-event` without opening the microphone
+- **AND** upon verification, Studio SHALL show an explicit verified confirmation and persist `shortcuts.setupCompleted = true` and `shortcuts.verifiedAtMs` when the user finishes setup.
+
+#### Scenario: Re-Running Shortcut Verification From Shortcuts Settings
+- **GIVEN** the user has already completed initial shortcut setup
+- **WHEN** the user opens **Shortcuts & Typing** settings
+- **THEN** Studio SHALL display the current shortcut registration status (active backend, verified badge, or remediation notice) and provide a button to re-open the Shortcut Setup & Live Verification Dialog at any time.
+
+---
+
+### Requirement: Windows Publisher Identity & Authenticode Code-Signing Release Pipeline
+The Windows build configuration and GitHub release workflow SHALL embed explicit publisher metadata (`AzadiyanDev`), maintain per-user NSIS installation (`currentUser`, no UAC elevation prompt), generate `SHA256SUMS.txt` checksums, and automatically Authenticode-sign and verify (`signtool verify /pa /v`) both `btype.exe` and Windows installers (`.exe`, `.msi`) with SHA-256 and RFC 3161 timestamping whenever Azure Trusted Signing or PKCS#12 certificate secrets are configured.
+
+#### Scenario: Signed Windows Release Build With Configured Credentials
+- **GIVEN** the GitHub Actions release workflow runs on `windows-latest` with Azure Trusted Signing or `WINDOWS_CERTIFICATE_BASE64` secrets configured
+- **WHEN** Tauri builds the NSIS `.exe` and WiX `.msi` installers
+- **THEN** `scripts/sign-windows.ps1` SHALL sign both the application executable and every generated installer with SHA-256 and an RFC 3161 timestamp server and pass `signtool verify /pa /v`
+- **AND** when signing secrets are absent, the workflow SHALL still build cleanly, publish `SHA256SUMS.txt`, and record unsigned build status in the CI log.
+
+### Requirement: Universal In-App Auto-Updater Across Windows and Linux Packages
+Studio SHALL check GitHub Releases for newer Btype versions (automatically on startup when `updates.autoCheck` is enabled and manually from General settings), display version info, release notes, and live download progress in English (LTR) and Persian (RTL), verify SHA-256 checksums when published, and apply updates seamlessly for Windows NSIS/MSI, Linux AppImage, Fedora/RHEL `.rpm`, and Ubuntu/Debian `.deb` installations.
+
+#### Scenario: Update Available Banner and One-Click Install
+- **GIVEN** a newer semantic release exists on GitHub Releases with a matching asset for the host installation kind
+- **WHEN** `check_for_updates` completes
+- **THEN** Studio SHALL display a non-intrusive update banner with the new version and a one-click Update button
+- **AND WHEN** the user clicks Update, `install_update` SHALL stream download progress via `btype://update-progress`, verify SHA-256 against release checksums if available, install via the platform-native mechanism, and relaunch Btype automatically.
+
+#### Scenario: Voice Dictation Remains 100% Offline When Updates Are Disabled or Unreachable
+- **GIVEN** the host has no internet access or `updates.autoCheck` is disabled
+- **WHEN** Btype launches
+- **THEN** startup and dictation SHALL proceed without delay or blocking errors, with zero audio or transcript network activity.
+
+---
+
+### Requirement: Unbuffered Real-Time Push-to-Talk Streaming Injection on Linux Wayland
+During Push-to-Talk dictation in `Auto-Type` mode on Linux Wayland, stabilized `LivePrefixLock` deltas SHALL inject live while the user is speaking rather than buffering until key release, clearing held Alt modifier state on the virtual keyboard before synthetic paste chords when falling back to Tier-2 `ydotool`.
+
+#### Scenario: Live Word-by-Word Typing in Electron Apps While Holding Right Alt
+- **GIVEN** the user holds Right Alt on GNOME Wayland with an Electron/Chromium text input focused where IBus returns `no_focus`
+- **WHEN** `LivePrefixLock` emits committed word deltas mid-sentence
+- **THEN** Tier-2 `ydotool` SHALL paste each stabilized delta immediately in real time (without waiting for Right Alt release), preserving session-scoped clipboard restoration at dictation end.

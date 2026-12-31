@@ -1,5 +1,14 @@
-import { Download, RotateCcw, Trash2, Upload } from 'lucide-react';
+import {
+  ArrowUpCircle,
+  CheckCircle2,
+  Download,
+  RefreshCw,
+  RotateCcw,
+  Trash2,
+  Upload,
+} from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
+import { cn } from '../../components/ui/cn';
 import {
   Button,
   PageHeader,
@@ -38,6 +47,9 @@ import type {
   UiConfig,
   UiLanguage,
   UiTheme,
+  UpdateInfo,
+  UpdateProgress,
+  UpdatesConfig,
   WritingStyle,
 } from '../../shared/types';
 import type { StudioToast } from '../StudioApp';
@@ -45,6 +57,11 @@ import type { StudioToast } from '../StudioApp';
 export interface GeneralSettingsViewProps {
   config: AppConfig;
   strings: StudioStrings;
+  updateInfo: UpdateInfo | null;
+  updateProgress: UpdateProgress | null;
+  updateBusy: 'checking' | 'installing' | null;
+  onCheckUpdates: () => void;
+  onInstallUpdate: () => void;
   onUpdateConfig: (patch: AppConfigPatch) => Promise<boolean | void> | void;
   onConfigReplaced: (next: AppConfig) => void;
   onPushToast: (toast: Omit<StudioToast, 'id'>, durationMs?: number) => string;
@@ -334,18 +351,35 @@ function sanitizeImportedConfigPatch(raw: unknown): AppConfigPatch | null {
     }
   }
 
+  if (isRecord(raw.updates)) {
+    const up: Partial<UpdatesConfig> = {};
+    if (isBool(raw.updates.autoCheck)) {
+      up.autoCheck = raw.updates.autoCheck;
+    }
+    if (Object.keys(up).length > 0) {
+      patch.updates = up;
+      sectionCount += 1;
+    }
+  }
+
   return sectionCount > 0 ? patch : null;
 }
 
 export function GeneralSettingsView({
   config,
   strings,
+  updateInfo,
+  updateProgress,
+  updateBusy,
+  onCheckUpdates,
+  onInstallUpdate,
   onUpdateConfig,
   onConfigReplaced,
   onPushToast,
 }: GeneralSettingsViewProps) {
   const [confirmClear, setConfirmClear] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
+  const [showReleaseNotes, setShowReleaseNotes] = useState(false);
   const [busyAction, setBusyAction] = useState<'clear' | 'reset' | null>(null);
   const [autostartEnabled, setAutostartState] = useState(false);
   const [autostartLoading, setAutostartLoading] = useState(true);
@@ -608,7 +642,145 @@ export function GeneralSettingsView({
             />
           </SettingGroup>
 
-          {/* Section 2: Performance */}
+          {/* Section 2: Software Updates */}
+          <SettingGroup title={strings.general.updatesSection}>
+            <SettingRow
+              label={strings.general.autoUpdateCheckTitle}
+              description={strings.general.autoUpdateCheckDesc}
+              control={
+                <Switch
+                  checked={config.updates.autoCheck}
+                  aria-label={strings.general.autoUpdateCheckTitle}
+                  onCheckedChange={(v) =>
+                    void onUpdateConfig({ updates: { autoCheck: v } })
+                  }
+                />
+              }
+            />
+
+            <SettingRow
+              label={
+                <div className="flex flex-wrap items-center gap-2">
+                  <span>{strings.general.currentVersionLabel}</span>
+                  <span
+                    dir="ltr"
+                    className="rounded-md border border-hairline bg-raised px-1.5 py-0.5 font-mono-tech text-[11.5px] text-fg-secondary"
+                  >
+                    v{updateInfo?.currentVersion ?? '1.2.0'}
+                  </span>
+                  {updateInfo ? (
+                    <span className="rounded-md border border-hairline bg-canvas px-1.5 py-0.5 text-[11px] text-fg-muted">
+                      {strings.general.installKindLabel(updateInfo.installKind)}
+                    </span>
+                  ) : null}
+                </div>
+              }
+              description={
+                updateInfo
+                  ? updateInfo.updateAvailable
+                    ? strings.general.updateAvailableTitle(
+                        updateInfo.latestVersion,
+                      )
+                    : strings.general.upToDateLabel(updateInfo.currentVersion)
+                  : undefined
+              }
+              control={
+                <div className="flex items-center gap-2">
+                  {updateInfo?.updateAvailable ? (
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      disabled={updateBusy !== null}
+                      onClick={onInstallUpdate}
+                    >
+                      <ArrowUpCircle className="size-3.5" strokeWidth={1.6} />
+                      <span>
+                        {updateBusy === 'installing'
+                          ? strings.general.updatingBtn
+                          : updateInfo.autoInstallSupported
+                            ? strings.general.updateNowBtn
+                            : strings.general.downloadInstallerBtn}
+                      </span>
+                    </Button>
+                  ) : null}
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={updateBusy !== null}
+                    onClick={onCheckUpdates}
+                  >
+                    <RefreshCw
+                      className={cn(
+                        'size-3.5',
+                        updateBusy === 'checking' && 'animate-spin',
+                      )}
+                      strokeWidth={1.6}
+                    />
+                    <span>
+                      {updateBusy === 'checking'
+                        ? strings.general.checkingUpdates
+                        : strings.general.checkUpdatesBtn}
+                    </span>
+                  </Button>
+                </div>
+              }
+            >
+              {updateBusy === 'installing' && updateProgress ? (
+                <div className="flex flex-col gap-1.5">
+                  <div className="flex items-center justify-between text-[12px] text-fg-secondary">
+                    <span>
+                      {updateProgress.stage === 'downloading'
+                        ? strings.general.updateStageDownloading(
+                            updateProgress.percent,
+                          )
+                        : updateProgress.stage === 'verifying'
+                          ? strings.general.updateStageVerifying
+                          : updateProgress.stage === 'installing'
+                            ? strings.general.updateStageInstalling
+                            : strings.general.updateStageRestarting}
+                    </span>
+                    <span dir="ltr" className="font-mono-tech">
+                      {updateProgress.percent}%
+                    </span>
+                  </div>
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-raised">
+                    <div
+                      className="h-full bg-accent transition-[width] duration-150"
+                      style={{ width: `${updateProgress.percent}%` }}
+                    />
+                  </div>
+                </div>
+              ) : updateInfo && !updateInfo.updateAvailable ? (
+                <div className="flex items-center gap-1.5 text-[12px] text-ok">
+                  <CheckCircle2 className="size-3.5" strokeWidth={1.7} />
+                  <span>
+                    {strings.general.upToDateLabel(updateInfo.currentVersion)}
+                  </span>
+                </div>
+              ) : null}
+
+              {updateInfo?.updateAvailable && updateInfo.releaseNotes ? (
+                <div className="flex flex-col gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowReleaseNotes((s) => !s)}
+                    className="w-fit cursor-pointer text-[12px] text-fg-secondary underline-offset-2 hover:text-fg hover:underline"
+                  >
+                    {showReleaseNotes
+                      ? strings.general.hideReleaseNotes
+                      : strings.general.releaseNotesToggle}
+                  </button>
+                  {showReleaseNotes ? (
+                    <pre className="max-h-40 overflow-y-auto whitespace-pre-wrap rounded-lg border border-hairline bg-canvas p-3 text-[12px] leading-relaxed text-fg-secondary">
+                      {updateInfo.releaseNotes}
+                    </pre>
+                  ) : null}
+                </div>
+              ) : null}
+            </SettingRow>
+          </SettingGroup>
+
+          {/* Section 3: Performance */}
           <SettingGroup title={strings.general.performanceSection}>
             <SettingRow
               label={strings.general.decodeProfileTitle}

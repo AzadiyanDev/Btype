@@ -32,6 +32,7 @@ import {
   startDictation,
   stopDictation,
 } from '../../shared/ipc';
+import { formatShortcutLabel } from '../../shared/shortcutKeys';
 import { telemetryStore } from '../../shared/telemetryStore';
 import { transcriptStore } from '../../shared/transcriptStore';
 import type {
@@ -98,8 +99,7 @@ export function LiveStudioView({
   const hold = config.shortcuts.mode === 'push_to_talk';
   const binding =
     (hold && config.shortcuts.pushToTalk) || config.shortcuts.toggleDictation;
-  const shortcutLabel =
-    binding === 'AltRight' ? strings.shortcuts.rightAlt : binding;
+  const shortcutLabel = formatShortcutLabel(binding, strings);
 
   // Hydrate from transcriptStore while respecting prior Edit/Clear across tab switches
   const [committedText, setCommittedText] = useState(() => {

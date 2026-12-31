@@ -15,8 +15,12 @@ import {
   type PipelineState,
   type PostProcPreviewResult,
   type SaveHistoryInput,
+  type ShortcutStatus,
+  type ShortcutTestEvent,
   type SttConfig,
   type TranscriptDelta,
+  type UpdateInfo,
+  type UpdateProgress,
 } from './types';
 
 export const PREVIEW_EVENT_STATE_CHANGED = 'btype://state-changed';
@@ -24,6 +28,9 @@ export const PREVIEW_EVENT_TRANSCRIPT_UPDATE = 'btype://transcript-update';
 export const PREVIEW_EVENT_INJECTION_NOTICE = 'btype://injection-notice';
 export const PREVIEW_EVENT_CONFIG_UPDATED = 'btype://config-updated';
 export const PREVIEW_EVENT_OVERLAY_LIFECYCLE = 'btype://overlay-lifecycle';
+export const PREVIEW_EVENT_SHORTCUT_STATUS = 'btype://shortcut-status';
+export const PREVIEW_EVENT_SHORTCUT_TEST_EVENT = 'btype://shortcut-test-event';
+export const PREVIEW_EVENT_UPDATE_PROGRESS = 'btype://update-progress';
 
 export type PreviewEventMap = {
   [PREVIEW_EVENT_STATE_CHANGED]: PipelineState;
@@ -31,6 +38,9 @@ export type PreviewEventMap = {
   [PREVIEW_EVENT_INJECTION_NOTICE]: InjectionNotice;
   [PREVIEW_EVENT_CONFIG_UPDATED]: AppConfig;
   [PREVIEW_EVENT_OVERLAY_LIFECYCLE]: OverlayLifecycleEvent;
+  [PREVIEW_EVENT_SHORTCUT_STATUS]: ShortcutStatus;
+  [PREVIEW_EVENT_SHORTCUT_TEST_EVENT]: ShortcutTestEvent;
+  [PREVIEW_EVENT_UPDATE_PROGRESS]: UpdateProgress;
 };
 
 type PreviewListeners = {
@@ -823,7 +833,15 @@ export class BrowserPreviewRuntime {
     [PREVIEW_EVENT_INJECTION_NOTICE]: new Set(),
     [PREVIEW_EVENT_CONFIG_UPDATED]: new Set(),
     [PREVIEW_EVENT_OVERLAY_LIFECYCLE]: new Set(),
+    [PREVIEW_EVENT_SHORTCUT_STATUS]: new Set(),
+    [PREVIEW_EVENT_SHORTCUT_TEST_EVENT]: new Set(),
+    [PREVIEW_EVENT_UPDATE_PROGRESS]: new Set(),
   };
+  private shortcutCapturePaused = false;
+  private shortcutTestActive = false;
+  private previewTestKeyDown: ((e: KeyboardEvent) => void) | null = null;
+  private previewTestKeyUp: ((e: KeyboardEvent) => void) | null = null;
+  private previewPttStartMs: number | null = null;
 
   constructor() {
     this.config = this.loadConfig();
@@ -1164,6 +1182,9 @@ export class BrowserPreviewRuntime {
     this.config = mergeAppConfig(this.config, patch);
     this.persistConfig();
     this.emit(PREVIEW_EVENT_CONFIG_UPDATED, this.config);
+    if (patch.shortcuts) {
+      this.emit(PREVIEW_EVENT_SHORTCUT_STATUS, this.getShortcutStatus());
+    }
     return this.config;
   }
 
@@ -1243,6 +1264,144 @@ export class BrowserPreviewRuntime {
       // Ignore storage access errors in restricted previews
     }
     return enabled;
+  }
+
+  public getShortcutStatus(): ShortcutStatus {
+    const active =
+      this.config.shortcuts.mode === 'push_to_talk'
+        ? this.config.shortcuts.pushToTalk || this.config.shortcuts.toggleDictation
+        : this.config.shortcuts.toggleDictation;
+    return {
+      registered: Boolean(active),
+      backend: 'linux_evdev',
+      activeShortcut: active,
+      mode: this.config.shortcuts.mode,
+      error: active ? null : 'No shortcut configured',
+      remediation: null,
+      evdevAccessible: true,
+      waylandPortalStatus: 'available',
+    };
+  }
+
+  public setShortcutCapturePaused(paused: boolean): void {
+    this.shortcutCapturePaused = paused;
+  }
+
+  public startShortcutTest(): ShortcutStatus {
+    this.stopShortcutTest();
+    this.shortcutTestActive = true;
+    const status = this.getShortcutStatus();
+
+    const matches = (e: KeyboardEvent, target: string): boolean => {
+      if (
+        target === 'AltRight' ||
+        target === 'ControlRight' ||
+        target === 'ShiftRight'
+      ) {
+        return e.code === target;
+      }
+      const parts = target.split('+');
+      const main = parts[parts.length - 1] ?? '';
+      const needCtrl = parts.includes('Ctrl');
+      const needAlt = parts.includes('Alt');
+      const needShift = parts.includes('Shift');
+      const needSuper = parts.includes('Super');
+      const codeOk =
+        e.code === main ||
+        e.code === `Key${main}` ||
+        e.code === `Digit${main}` ||
+        (main === 'Space' && e.code === 'Space');
+      return (
+        codeOk &&
+        e.ctrlKey === needCtrl &&
+        e.altKey === needAlt &&
+        e.shiftKey === needShift &&
+        e.metaKey === needSuper
+      );
+    };
+
+    this.previewTestKeyDown = (e: KeyboardEvent) => {
+      if (!this.shortcutTestActive || this.shortcutCapturePaused) return;
+      const cur = this.getShortcutStatus();
+      if (!matches(e, cur.activeShortcut)) return;
+      e.preventDefault();
+      if (cur.mode === 'toggle') {
+        this.emit(PREVIEW_EVENT_SHORTCUT_TEST_EVENT, {
+          phase: 'verified',
+          shortcut: cur.activeShortcut,
+          mode: cur.mode,
+          backend: cur.backend,
+          holdMs: 0,
+        });
+      } else if (this.previewPttStartMs === null) {
+        this.previewPttStartMs = Date.now();
+        this.emit(PREVIEW_EVENT_SHORTCUT_TEST_EVENT, {
+          phase: 'pressed',
+          shortcut: cur.activeShortcut,
+          mode: cur.mode,
+          backend: cur.backend,
+          holdMs: 0,
+        });
+      }
+    };
+
+    this.previewTestKeyUp = () => {
+      if (!this.shortcutTestActive || this.previewPttStartMs === null) return;
+      const cur = this.getShortcutStatus();
+      const holdMs = Date.now() - this.previewPttStartMs;
+      this.previewPttStartMs = null;
+      this.emit(PREVIEW_EVENT_SHORTCUT_TEST_EVENT, {
+        phase: 'verified',
+        shortcut: cur.activeShortcut,
+        mode: cur.mode,
+        backend: cur.backend,
+        holdMs,
+      });
+    };
+
+    window.addEventListener('keydown', this.previewTestKeyDown, true);
+    window.addEventListener('keyup', this.previewTestKeyUp, true);
+    return status;
+  }
+
+  public stopShortcutTest(): void {
+    this.shortcutTestActive = false;
+    this.previewPttStartMs = null;
+    if (this.previewTestKeyDown) {
+      window.removeEventListener('keydown', this.previewTestKeyDown, true);
+      this.previewTestKeyDown = null;
+    }
+    if (this.previewTestKeyUp) {
+      window.removeEventListener('keyup', this.previewTestKeyUp, true);
+      this.previewTestKeyUp = null;
+    }
+  }
+
+  public getUpdateStatus(): UpdateInfo | null {
+    return null;
+  }
+
+  public checkForUpdates(): UpdateInfo {
+    return {
+      currentVersion: '1.2.0',
+      latestVersion: '1.2.0',
+      updateAvailable: false,
+      releaseName: 'Btype v1.2.0',
+      releaseNotes: '',
+      releaseUrl: 'https://github.com/AzadiyanDev/Btype/releases/latest',
+      publishedAt: null,
+      installKind: 'linux_rpm',
+      autoInstallSupported: true,
+      assetName: null,
+      assetUrl: null,
+      assetSizeBytes: 0,
+      checksumUrl: null,
+      checkedAtMs: Date.now(),
+    };
+  }
+
+  public installUpdate(): string {
+    return 'Preview mode — already up to date';
   }
 }
 

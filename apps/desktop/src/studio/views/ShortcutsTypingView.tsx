@@ -1,8 +1,16 @@
-import { Check, Copy } from 'lucide-react';
+import {
+  AlertTriangle,
+  Check,
+  CheckCircle2,
+  Copy,
+  Keyboard,
+  RefreshCw,
+} from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { cn } from '../../components/ui/cn';
 import {
   Button,
+  Kbd,
   PageHeader,
   RangeSlider,
   SegmentedControl,
@@ -12,6 +20,16 @@ import {
   Switch,
 } from '../../components/ui/primitives';
 import type { StudioStrings } from '../../shared/i18n';
+import {
+  retryShortcutRegistration,
+  setShortcutCapturePaused,
+} from '../../shared/ipc';
+import {
+  captureShortcutFromKeyEvent,
+  formatShortcutLabel,
+  isAsciiShortcutLabel,
+  RESERVED_SHORTCUTS,
+} from '../../shared/shortcutKeys';
 import { useDebouncedSlider } from '../../shared/useDebouncedSlider';
 import type {
   AppConfig,
@@ -20,27 +38,20 @@ import type {
   DictationMode,
   InjectionMode,
   PlatformCapabilities,
+  ShortcutStatus,
 } from '../../shared/types';
 import type { StudioToast } from '../StudioApp';
 
 export interface ShortcutsTypingViewProps {
   config: AppConfig;
   platformCaps: PlatformCapabilities | null;
+  shortcutStatus: ShortcutStatus | null;
   strings: StudioStrings;
   onUpdateConfig: (patch: AppConfigPatch) => Promise<void>;
+  onShortcutStatusChange: (status: ShortcutStatus) => void;
+  onOpenShortcutSetup: () => void;
   onPushToast: (toast: Omit<StudioToast, 'id'>, durationMs?: number) => string;
 }
-
-const RESERVED_SHORTCUTS = new Set([
-  'Alt+Tab',
-  'Alt+F4',
-  'Ctrl+Alt+Delete',
-  'Super+L',
-  'Ctrl+C',
-  'Ctrl+V',
-  'Ctrl+X',
-  'Ctrl+Q',
-]);
 
 const INJECTION_MODES: readonly InjectionMode[] = [
   'auto_type',
@@ -48,89 +59,14 @@ const INJECTION_MODES: readonly InjectionMode[] = [
   'overlay_only',
 ];
 
-const MODIFIER_CODES = new Set([
-  'ControlLeft',
-  'ControlRight',
-  'AltLeft',
-  'AltRight',
-  'ShiftLeft',
-  'ShiftRight',
-  'MetaLeft',
-  'MetaRight',
-]);
-
-const CODE_SYMBOL_MAP: Record<string, string> = {
-  Space: 'Space',
-  Enter: 'Enter',
-  Tab: 'Tab',
-  Backspace: 'Backspace',
-  Delete: 'Delete',
-  Insert: 'Insert',
-  Home: 'Home',
-  End: 'End',
-  PageUp: 'PageUp',
-  PageDown: 'PageDown',
-  ArrowUp: 'Up',
-  ArrowDown: 'Down',
-  ArrowLeft: 'Left',
-  ArrowRight: 'Right',
-  Minus: '-',
-  Equal: '=',
-  BracketLeft: '[',
-  BracketRight: ']',
-  Backslash: '\\',
-  Semicolon: ';',
-  Quote: "'",
-  Backquote: '`',
-  Comma: ',',
-  Period: '.',
-  Slash: '/',
-};
-
-function mapPhysicalKeyCode(e: KeyboardEvent): string | null {
-  const code = e.code;
-  if (MODIFIER_CODES.has(code)) return null;
-  if (/^Key([A-Z])$/.test(code)) return code.slice(3);
-  if (/^Digit([0-9])$/.test(code)) return code.slice(5);
-  if (/^F([1-9]|1[0-2])$/.test(code)) return code;
-  if (code in CODE_SYMBOL_MAP) return CODE_SYMBOL_MAP[code] ?? null;
-
-  const keyName = e.key;
-  if (
-    !keyName ||
-    keyName === 'Dead' ||
-    keyName === 'Process' ||
-    keyName === 'Unidentified' ||
-    ['Control', 'Alt', 'Shift', 'Meta', 'OS'].includes(keyName)
-  ) {
-    return null;
-  }
-  if (keyName === ' ') return 'Space';
-  if (keyName.startsWith('Arrow')) return keyName.replace('Arrow', '');
-  return keyName.length === 1 ? keyName.toUpperCase() : keyName;
-}
-
-function formatKeyEventCombo(e: KeyboardEvent): string | null {
-  const keyName = mapPhysicalKeyCode(e);
-  if (!keyName) return null;
-
-  const mods: string[] = [];
-  if (e.ctrlKey) mods.push('Ctrl');
-  if (e.altKey) mods.push('Alt');
-  if (e.shiftKey) mods.push('Shift');
-  if (e.metaKey) mods.push('Super');
-
-  if (mods.length === 0 && !/^F([1-9]|1[0-2])$/.test(keyName)) {
-    return null;
-  }
-  return [...mods, keyName].join('+');
-}
-
 export function ShortcutsTypingView({
   config,
   platformCaps,
+  shortcutStatus,
   strings,
   onUpdateConfig,
+  onShortcutStatusChange,
+  onOpenShortcutSetup,
   onPushToast,
 }: ShortcutsTypingViewProps) {
   const [recordingSlot, setRecordingSlot] = useState<'toggle' | 'ptt' | null>(
@@ -138,7 +74,10 @@ export function ShortcutsTypingView({
   );
   const [conflictMsg, setConflictMsg] = useState<string | null>(null);
   const [copiedCli, setCopiedCli] = useState(false);
+  const [copiedFix, setCopiedFix] = useState(false);
+  const [retrying, setRetrying] = useState(false);
   const copiedTimerRef = useRef<number | null>(null);
+  const copiedFixTimerRef = useRef<number | null>(null);
 
   const defaultDelayMs = platformCaps?.defaultClipboardRestoreDelayMs ?? 120;
   const effectiveDelayMs =
@@ -157,11 +96,17 @@ export function ShortcutsTypingView({
         window.clearTimeout(copiedTimerRef.current);
         copiedTimerRef.current = null;
       }
+      if (copiedFixTimerRef.current !== null) {
+        window.clearTimeout(copiedFixTimerRef.current);
+        copiedFixTimerRef.current = null;
+      }
     };
   }, []);
 
   useEffect(() => {
     if (!recordingSlot) return;
+
+    void setShortcutCapturePaused(true).catch(() => {});
 
     const handleKeyDown = (e: KeyboardEvent) => {
       e.preventDefault();
@@ -173,31 +118,13 @@ export function ShortcutsTypingView({
         return;
       }
 
-      const combo =
-        recordingSlot === 'ptt' && e.code === 'AltRight'
-          ? 'AltRight'
-          : formatKeyEventCombo(e);
+      const combo = captureShortcutFromKeyEvent(e, {
+        allowStandaloneModifier: true,
+      });
       if (!combo) return;
 
       if (RESERVED_SHORTCUTS.has(combo)) {
         setConflictMsg(strings.shortcuts.reservedConflict(combo));
-        return;
-      }
-
-      if (
-        recordingSlot === 'toggle' &&
-        config.shortcuts.pushToTalk &&
-        combo === config.shortcuts.pushToTalk
-      ) {
-        setConflictMsg(strings.shortcuts.alreadyBoundPtt(combo));
-        return;
-      }
-
-      if (
-        recordingSlot === 'ptt' &&
-        combo === config.shortcuts.toggleDictation
-      ) {
-        setConflictMsg(strings.shortcuts.alreadyBoundToggle(combo));
         return;
       }
 
@@ -214,7 +141,10 @@ export function ShortcutsTypingView({
     };
 
     window.addEventListener('keydown', handleKeyDown, true);
-    return () => window.removeEventListener('keydown', handleKeyDown, true);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown, true);
+      void setShortcutCapturePaused(false).catch(() => {});
+    };
   }, [
     recordingSlot,
     config.shortcuts.pushToTalk,
@@ -222,6 +152,32 @@ export function ShortcutsTypingView({
     onUpdateConfig,
     strings.shortcuts,
   ]);
+
+  const handleRetryRegister = async () => {
+    setRetrying(true);
+    try {
+      const next = await retryShortcutRegistration();
+      onShortcutStatusChange(next);
+    } finally {
+      setRetrying(false);
+    }
+  };
+
+  const handleCopyFix = async (cmd: string) => {
+    try {
+      await navigator.clipboard.writeText(cmd);
+      setCopiedFix(true);
+      if (copiedFixTimerRef.current !== null) {
+        window.clearTimeout(copiedFixTimerRef.current);
+      }
+      copiedFixTimerRef.current = window.setTimeout(() => {
+        copiedFixTimerRef.current = null;
+        setCopiedFix(false);
+      }, 1600);
+    } catch {
+      onPushToast({ tone: 'warning', message: strings.studio.copyFailedToast });
+    }
+  };
 
   const handleCopyCli = async () => {
     const cmd = platformCaps?.cliTriggerCommand || 'btype --toggle';
@@ -253,19 +209,136 @@ export function ShortcutsTypingView({
 
   const isWayland = platformCaps?.displayServer === 'wayland';
 
+  const toggleDisplay =
+    recordingSlot === 'toggle'
+      ? strings.shortcuts.pressKeys
+      : formatShortcutLabel(config.shortcuts.toggleDictation, strings);
+
   const pttDisplay =
     recordingSlot === 'ptt'
       ? strings.shortcuts.pressKeys
-      : config.shortcuts.pushToTalk === 'AltRight'
-        ? strings.shortcuts.rightAlt
-        : config.shortcuts.pushToTalk ?? strings.shortcuts.unbound;
+      : formatShortcutLabel(config.shortcuts.pushToTalk, strings);
+
+  const isStatusOk = shortcutStatus?.registered ?? true;
+  const isEvdevPermError =
+    shortcutStatus?.backend === 'unavailable_evdev_permission';
 
   return (
     <div className="flex h-full min-h-0 flex-col overflow-hidden bg-canvas">
-      <PageHeader title={strings.shortcuts.title} />
+      <PageHeader
+        title={strings.shortcuts.title}
+        actions={
+          <Button variant="secondary" size="sm" onClick={onOpenShortcutSetup}>
+            <Keyboard className="size-3.5" strokeWidth={1.6} />
+            <span>{strings.shortcuts.setupWizardBtn}</span>
+          </Button>
+        }
+      />
 
       <div className="flex-1 overflow-y-auto px-6 py-6">
         <div className="mx-auto flex max-w-3xl flex-col gap-6">
+          {/* Live Shortcut Status Banner */}
+          {shortcutStatus ? (
+            <div
+              className={cn(
+                'flex flex-col gap-2.5 rounded-xl border px-4 py-3',
+                isStatusOk
+                  ? 'border-hairline bg-surface'
+                  : 'border-danger/40 bg-danger/5',
+              )}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  {isStatusOk ? (
+                    <CheckCircle2
+                      className="size-4 shrink-0 text-ok"
+                      strokeWidth={1.7}
+                    />
+                  ) : (
+                    <AlertTriangle
+                      className="size-4 shrink-0 text-danger"
+                      strokeWidth={1.7}
+                    />
+                  )}
+                  <span className="text-[13px] font-medium text-fg">
+                    {isStatusOk
+                      ? strings.shortcuts.statusActive
+                      : isEvdevPermError
+                        ? strings.shortcuts.statusPermissionNeeded
+                        : strings.shortcuts.statusFailed}
+                  </span>
+                  {shortcutStatus.activeShortcut ? (
+                    <Kbd>
+                      {formatShortcutLabel(
+                        shortcutStatus.activeShortcut,
+                        strings,
+                      )}
+                    </Kbd>
+                  ) : null}
+                  {config.shortcuts.verifiedAtMs && isStatusOk ? (
+                    <span className="rounded-md border border-ok/35 bg-ok/10 px-1.5 py-0.5 text-[11px] font-medium text-ok">
+                      {strings.shortcuts.statusVerified}
+                    </span>
+                  ) : null}
+                </div>
+                <div className="flex items-center gap-2">
+                  <span className="text-[11.5px] text-fg-muted">
+                    {strings.shortcuts.backendLabel(shortcutStatus.backend)}
+                  </span>
+                  {!isStatusOk ? (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={retrying}
+                      onClick={() => void handleRetryRegister()}
+                    >
+                      <RefreshCw
+                        className={cn('size-3.5', retrying && 'animate-spin')}
+                        strokeWidth={1.6}
+                      />
+                      <span>{strings.shortcuts.retryRegister}</span>
+                    </Button>
+                  ) : null}
+                </div>
+              </div>
+
+              {!isStatusOk && shortcutStatus.error ? (
+                <p className="text-[12px] leading-relaxed text-fg-secondary">
+                  {shortcutStatus.error}
+                </p>
+              ) : null}
+
+              {isEvdevPermError && shortcutStatus.remediation ? (
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-hairline bg-canvas px-3 py-1.5">
+                  <code
+                    dir="ltr"
+                    className="truncate font-mono-tech text-[11.5px] text-fg-secondary"
+                  >
+                    {shortcutStatus.remediation}
+                  </code>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() =>
+                      void handleCopyFix(shortcutStatus.remediation ?? '')
+                    }
+                  >
+                    {copiedFix ? (
+                      <Check className="size-3.5 text-ok" strokeWidth={1.6} />
+                    ) : (
+                      <Copy className="size-3.5" strokeWidth={1.6} />
+                    )}
+                    <span>
+                      {copiedFix
+                        ? strings.studio.copied
+                        : strings.shortcuts.copyFixCommand}
+                    </span>
+                  </Button>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
           {/* Section 1: Global Shortcuts */}
           <SettingGroup title={strings.shortcuts.hotkeysSection}>
             <SettingRow
@@ -274,9 +347,21 @@ export function ShortcutsTypingView({
                 <SegmentedControl
                   value={config.shortcuts.mode}
                   options={modeOptions}
-                  onChange={(mode) =>
-                    void onUpdateConfig({ shortcuts: { mode } })
-                  }
+                  onChange={(mode) => {
+                    if (mode === 'push_to_talk' && !config.shortcuts.pushToTalk) {
+                      void onUpdateConfig({
+                        shortcuts: {
+                          mode,
+                          pushToTalk:
+                            platformCaps?.os === 'windows'
+                              ? 'ControlRight'
+                              : 'AltRight',
+                        },
+                      });
+                    } else {
+                      void onUpdateConfig({ shortcuts: { mode } });
+                    }
+                  }}
                   aria-label={strings.shortcuts.triggerMode}
                 />
               }
@@ -289,16 +374,25 @@ export function ShortcutsTypingView({
                 <Button
                   variant={recordingSlot === 'toggle' ? 'primary' : 'secondary'}
                   size="sm"
-                  dir={recordingSlot === 'toggle' ? undefined : 'ltr'}
-                  className={recordingSlot === 'toggle' ? undefined : 'font-mono-tech'}
+                  dir={
+                    recordingSlot === 'toggle'
+                      ? undefined
+                      : isAsciiShortcutLabel(toggleDisplay)
+                        ? 'ltr'
+                        : 'auto'
+                  }
+                  className={
+                    recordingSlot === 'toggle' ||
+                    !isAsciiShortcutLabel(toggleDisplay)
+                      ? undefined
+                      : 'font-mono-tech'
+                  }
                   onClick={() => {
                     setConflictMsg(null);
                     setRecordingSlot((c) => (c === 'toggle' ? null : 'toggle'));
                   }}
                 >
-                  {recordingSlot === 'toggle'
-                    ? strings.shortcuts.pressKeys
-                    : config.shortcuts.toggleDictation}
+                  {toggleDisplay}
                 </Button>
               }
             />
@@ -314,10 +408,14 @@ export function ShortcutsTypingView({
                     dir={
                       recordingSlot === 'ptt' || !config.shortcuts.pushToTalk
                         ? undefined
-                        : 'ltr'
+                        : isAsciiShortcutLabel(pttDisplay)
+                          ? 'ltr'
+                          : 'auto'
                     }
                     className={
-                      recordingSlot === 'ptt' || !config.shortcuts.pushToTalk
+                      recordingSlot === 'ptt' ||
+                      !config.shortcuts.pushToTalk ||
+                      !isAsciiShortcutLabel(pttDisplay)
                         ? undefined
                         : 'font-mono-tech'
                     }

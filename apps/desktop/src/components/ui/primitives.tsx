@@ -270,11 +270,14 @@ export function Kbd({
   variant?: 'default' | 'onAccent';
   className?: string;
 }) {
+  const isAscii =
+    typeof children === 'string' ? /^[\x20-\x7E]+$/.test(children) : true;
   return (
     <kbd
-      dir="ltr"
+      dir={isAscii ? 'ltr' : 'auto'}
       className={cn(
-        'inline-flex h-5 shrink-0 items-center rounded-md border px-1.5 font-mono-tech text-[11px] font-medium',
+        'inline-flex h-5 shrink-0 items-center rounded-md border px-1.5 text-[11px] font-medium',
+        isAscii && 'font-mono-tech',
         variant === 'onAccent'
           ? 'border-white/30 bg-black/25 text-white'
           : 'border-hairline bg-raised text-fg-secondary',

@@ -226,12 +226,6 @@ struct WaylandSessionClipboard {
     restore_delay_ms: Option<u32>,
 }
 
-struct DeferredPttPaste {
-    text: String,
-    is_terminal: bool,
-    clipboard_restore_delay_ms: Option<u32>,
-}
-
 struct XWaylandTargetsClient {
     conn: RustConnection,
     win: Window,
@@ -386,63 +380,34 @@ thread_local! {
     static WTYPE_SETTLED_THIS_SESSION: Cell<bool> = const { Cell::new(false) };
     /// Session-scoped Tier-2 clipboard snapshot (captured once, restored once at session end).
     static SESSION_CLIPBOARD: RefCell<Option<WaylandSessionClipboard>> = const { RefCell::new(None) };
-    /// Coalesced Tier-2 buffer deferred while Push-to-Talk modifier (Right Alt) is physically held.
-    static DEFERRED_PTT_PASTE: RefCell<Option<DeferredPttPaste>> = const { RefCell::new(None) };
 }
 
 /// Resets per-session Wayland caches and ensures any previous session clipboard is restored.
 pub fn begin_session() {
     SESSION_ACTIVE_WINDOW.with(|s| *s.borrow_mut() = None);
     WTYPE_SETTLED_THIS_SESSION.with(|s| s.set(false));
-    DEFERRED_PTT_PASTE.with(|s| *s.borrow_mut() = None);
     let _ = restore_session_clipboard_if_any();
 }
 
-/// Flushes any PTT-deferred Tier-2 text in one atomic paste after Right Alt releases,
-/// then performs the single session-end conditional clipboard restore.
+/// Performs the single session-end conditional clipboard restore.
 pub fn end_session() -> Option<InjectionNotice> {
     SESSION_ACTIVE_WINDOW.with(|s| *s.borrow_mut() = None);
     WTYPE_SETTLED_THIS_SESSION.with(|s| s.set(false));
-
-    let deferred = DEFERRED_PTT_PASTE.with(|s| s.borrow_mut().take());
-    let mut notice = None;
-
-    if let Some(buf) = deferred {
-        if !buf.text.is_empty() {
-            // Brief settle so the physical PTT key release clears compositor modifier state.
-            thread::sleep(Duration::from_millis(20));
-            if let Err(outcome) = inject_via_clipboard_and_ydotool_session(
-                &buf.text,
-                buf.is_terminal,
-                buf.clipboard_restore_delay_ms,
-                true,
-            ) {
-                notice = Some(outcome_to_notice(outcome));
-            }
-        }
-    }
-
-    if let Some(restore_notice) = restore_session_clipboard_if_any() {
-        if notice.is_none() {
-            notice = Some(restore_notice);
-        }
-    }
-    notice
+    restore_session_clipboard_if_any()
 }
 
-/// Discards any PTT-deferred buffer on cancellation/shutdown and restores the session clipboard.
+/// Restores the session clipboard on cancellation/shutdown.
 pub fn cancel_session() {
     SESSION_ACTIVE_WINDOW.with(|s| *s.borrow_mut() = None);
     WTYPE_SETTLED_THIS_SESSION.with(|s| s.set(false));
-    DEFERRED_PTT_PASTE.with(|s| *s.borrow_mut() = None);
     let _ = restore_session_clipboard_if_any();
 }
 
 /// Executes Wayland injection along the 5-tier ladder:
 /// - Tier 1: `wtype` (native UTF-8 Persian+ZWNJ, `AutoType` mode only on wlroots)
 /// - Tier 1b: Direct IBus `commit_text()` (0 clipboard touches, session-pinned on GNOME/IBus)
-/// - Tier 2: Session-scoped Clipboard-Swap (`arboard`/`wl-copy`) + `ydotool key --key-delay 0`
-///   (deferred & coalesced while PTT modifier is held so Right Alt never corrupts `Ctrl+V`)
+/// - Tier 2: Session-scoped Clipboard-Swap (`arboard`/`wl-copy`) + live `ydotool key --key-delay 0`
+///   (clearing held virtual PTT modifiers before pasting so words stream in real time)
 /// - Tier 3/4: Portal / Clipboard-Only graceful fallback with user diagnostic notice.
 pub fn inject(req: &InjectionRequest) -> Option<InjectionNotice> {
     let active = query_active_window_cached();
@@ -485,42 +450,14 @@ pub fn inject(req: &InjectionRequest) -> Option<InjectionNotice> {
         return None;
     }
 
-    // Tier 2: Session-scoped Clipboard-Swap + `ydotool key` paste (NEVER `ydotool type` for Persian!)
+    // Tier 2: Session-scoped Clipboard-Swap + `ydotool key` paste (NEVER `ydotool type` for Persian!).
+    // Streams every stabilized delta LIVE in real time even during Push-to-Talk.
     if command_exists("ydotool") {
-        // When Push-to-Talk (Right Alt) is physically held, firing `ydotool key Ctrl+V` produces
-        // `Ctrl+Alt+V` in the target app and drops words. Also keep appending into an existing
-        // deferred PTT buffer so final `session.finish()` words emitted right after Right Alt
-        // release never paste ahead of earlier deferred chunks (preserving strict FIFO order).
-        let defer_to_ptt_buf = crate::hotkeys::is_ptt_modifier_held()
-            || DEFERRED_PTT_PASTE.with(|slot| slot.borrow().is_some());
-        if defer_to_ptt_buf {
-            DEFERRED_PTT_PASTE.with(|slot| {
-                let mut guard = slot.borrow_mut();
-                match guard.as_mut() {
-                    Some(buf) => {
-                        buf.text.push_str(&req.text);
-                        buf.is_terminal |= is_terminal;
-                        if req.clipboard_restore_delay_ms.is_some() {
-                            buf.clipboard_restore_delay_ms = req.clipboard_restore_delay_ms;
-                        }
-                    }
-                    None => {
-                        *guard = Some(DeferredPttPaste {
-                            text: req.text.clone(),
-                            is_terminal,
-                            clipboard_restore_delay_ms: req.clipboard_restore_delay_ms,
-                        });
-                    }
-                }
-            });
-            return None;
-        }
-
         return match inject_via_clipboard_and_ydotool_session(
             &req.text,
             is_terminal,
             req.clipboard_restore_delay_ms,
-            false,
+            crate::hotkeys::is_ptt_modifier_held(),
         ) {
             Ok(()) => None,
             Err(outcome) => Some(outcome_to_notice(outcome)),
@@ -705,7 +642,7 @@ fn inject_via_clipboard_and_ydotool_session(
     text: &str,
     is_terminal: bool,
     restore_delay_ms: Option<u32>,
-    is_final_flush: bool,
+    release_held_alt: bool,
 ) -> Result<(), YdotoolOutcome> {
     let fast = use_x_selection();
 
@@ -730,7 +667,7 @@ fn inject_via_clipboard_and_ydotool_session(
 
     let mut fresh_previous = None;
     if need_snapshot {
-        if !fast && !is_final_flush {
+        if !fast {
             thread::sleep(Duration::from_millis(45));
         }
         fresh_previous = Some(snapshot_selection()?);
@@ -779,8 +716,24 @@ fn inject_via_clipboard_and_ydotool_session(
     }
 
     // `--key-delay 0` removes ydotool's default 12 ms inter-event sleep (saves 48–72 ms/paste).
-    let keys: &[&str] = if is_terminal {
-        &[
+    // When Push-to-Talk modifier is physically held, emit virtual Alt/Shift release right
+    // before the paste chord so words stream live without producing corrupted modified chords.
+    let keys: &[&str] = match (is_terminal, release_held_alt) {
+        (true, true) => &[
+            "key",
+            "--key-delay",
+            "0",
+            "100:0",
+            "56:0",
+            "54:0",
+            "29:1",
+            "42:1",
+            "47:1",
+            "47:0",
+            "42:0",
+            "29:0",
+        ],
+        (true, false) => &[
             "key",
             "--key-delay",
             "0",
@@ -790,9 +743,20 @@ fn inject_via_clipboard_and_ydotool_session(
             "47:0",
             "42:0",
             "29:0",
-        ]
-    } else {
-        &["key", "--key-delay", "0", "29:1", "47:1", "47:0", "29:0"]
+        ],
+        (false, true) => &[
+            "key",
+            "--key-delay",
+            "0",
+            "100:0",
+            "56:0",
+            "54:0",
+            "29:1",
+            "47:1",
+            "47:0",
+            "29:0",
+        ],
+        (false, false) => &["key", "--key-delay", "0", "29:1", "47:1", "47:0", "29:0"],
     };
 
     let pasted = ydotool_command()
@@ -817,9 +781,7 @@ fn inject_via_clipboard_and_ydotool_session(
     }
 
     // Brief inter-paste settle during active streaming; full settle + restore runs once in `end_session`.
-    if !is_final_flush {
-        thread::sleep(Duration::from_millis(35));
-    }
+    thread::sleep(Duration::from_millis(35));
     Ok(())
 }
 

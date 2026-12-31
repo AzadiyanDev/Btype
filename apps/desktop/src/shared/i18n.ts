@@ -263,9 +263,42 @@ export interface StudioStrings {
     unbound: string;
     clearBinding: string;
     rightAlt: string;
+    rightCtrl: string;
+    rightShift: string;
     reservedConflict: (combo: string) => string;
     alreadyBoundPtt: (combo: string) => string;
     alreadyBoundToggle: (combo: string) => string;
+    setupWizardBtn: string;
+    statusActive: string;
+    statusVerified: string;
+    statusFailed: string;
+    statusPermissionNeeded: string;
+    backendLabel: (backend: string) => string;
+    retryRegister: string;
+    copyFixCommand: string;
+    setupModal: {
+      title: string;
+      subtitle: string;
+      stepChooseMode: string;
+      stepChooseKey: string;
+      stepTestLive: string;
+      recordKeyBtn: string;
+      recordingHint: string;
+      presetsLabel: string;
+      testWaitingToggle: (key: string) => string;
+      testWaitingPtt: (key: string) => string;
+      testHoldingPtt: (key: string) => string;
+      testVerifiedToggle: (key: string) => string;
+      testVerifiedPtt: (key: string, holdMs: number) => string;
+      testBlockedTitle: string;
+      testWaylandPermissionHint: string;
+      testConflictHint: string;
+      testAgain: string;
+      finishBtn: string;
+      saveWithoutTestBtn: string;
+      skipForNowBtn: string;
+      verifiedSavedToast: string;
+    };
     waylandPortal: string;
     portalStatus: (raw: string) => string;
     cliTrigger: string;
@@ -353,6 +386,26 @@ export interface StudioStrings {
     resetBtn: string;
     confirmReset: string;
     resetToast: string;
+    updatesSection: string;
+    autoUpdateCheckTitle: string;
+    autoUpdateCheckDesc: string;
+    currentVersionLabel: string;
+    checkUpdatesBtn: string;
+    checkingUpdates: string;
+    upToDateLabel: (version: string) => string;
+    updateAvailableTitle: (version: string) => string;
+    updateNowBtn: string;
+    updatingBtn: string;
+    downloadInstallerBtn: string;
+    releaseNotesToggle: string;
+    hideReleaseNotes: string;
+    updateStageDownloading: (pct: number) => string;
+    updateStageVerifying: string;
+    updateStageInstalling: string;
+    updateStageRestarting: string;
+    updateCheckFailedToast: string;
+    updateInstallFailedToast: string;
+    installKindLabel: (kind: string) => string;
   };
   common: {
     dismiss: string;
@@ -641,9 +694,66 @@ const EN: StudioStrings = {
     unbound: 'Not set',
     clearBinding: 'Clear',
     rightAlt: 'Right Alt',
+    rightCtrl: 'Right Ctrl',
+    rightShift: 'Right Shift',
     reservedConflict: (c) => `${c} is reserved by the system`,
     alreadyBoundPtt: (c) => `${c} is already used for Push-to-Talk`,
     alreadyBoundToggle: (c) => `${c} is already used for Toggle`,
+    setupWizardBtn: 'Setup & Test Shortcut',
+    statusActive: 'Active globally',
+    statusVerified: 'Verified',
+    statusFailed: 'Shortcut not active',
+    statusPermissionNeeded: 'Permission required on Linux Wayland',
+    backendLabel: (backend) => {
+      switch (backend) {
+        case 'linux_evdev':
+          return 'Linux Global Input (evdev)';
+        case 'x11_global_shortcut':
+          return 'Linux X11 Global Hotkey';
+        case 'windows_global_shortcut':
+          return 'Windows Global Hotkey';
+        case 'windows_keystate':
+          return 'Windows Direct Key Monitor';
+        case 'cli_socket':
+          return 'Compositor CLI Socket';
+        case 'unavailable_evdev_permission':
+          return 'Needs /dev/input access';
+        default:
+          return 'Not registered';
+      }
+    },
+    retryRegister: 'Retry',
+    copyFixCommand: 'Copy command',
+    setupModal: {
+      title: 'Set up your dictation shortcut',
+      subtitle:
+        'Pick your preferred shortcut and test it right here to confirm it triggers globally on your system.',
+      stepChooseMode: '1. Activation mode',
+      stepChooseKey: '2. Choose your shortcut',
+      stepTestLive: '3. Test it live',
+      recordKeyBtn: 'Press to record shortcut',
+      recordingHint: 'Press any key combo or Right Alt / Right Ctrl / F8 (Esc to cancel)',
+      presetsLabel: 'Quick presets',
+      testWaitingToggle: (key) =>
+        `Press ${key} right now to verify your global shortcut works.`,
+      testWaitingPtt: (key) =>
+        `Hold ${key} briefly, then release it to verify Push-to-Talk works.`,
+      testHoldingPtt: (key) => `Holding ${key} — now release to complete test…`,
+      testVerifiedToggle: (key) =>
+        `${key} received from the OS and verified! Your shortcut is ready.`,
+      testVerifiedPtt: (key, holdMs) =>
+        `${key} hold & release verified (${holdMs} ms)! Push-to-Talk is ready.`,
+      testBlockedTitle: 'Shortcut could not be registered',
+      testWaylandPermissionHint:
+        'Run this command once in Terminal, then log out and back in — or bind `btype --toggle` in your desktop keyboard settings:',
+      testConflictHint:
+        'Another app or the OS already owns this shortcut. Choose a different key or preset above.',
+      testAgain: 'Test again',
+      finishBtn: 'Save & Start Using Btype',
+      saveWithoutTestBtn: 'Save anyway',
+      skipForNowBtn: 'Remind me later',
+      verifiedSavedToast: 'Global shortcut verified and saved',
+    },
     waylandPortal: 'Wayland portal',
     portalStatus: (raw) =>
       raw === 'active'
@@ -739,6 +849,41 @@ const EN: StudioStrings = {
     resetBtn: 'Reset defaults',
     confirmReset: 'Confirm reset',
     resetToast: 'Settings restored to defaults',
+    updatesSection: 'Software updates',
+    autoUpdateCheckTitle: 'Check for updates automatically',
+    autoUpdateCheckDesc: 'Silently checks GitHub Releases on launch (voice recognition stays 100% offline)',
+    currentVersionLabel: 'Installed version',
+    checkUpdatesBtn: 'Check for updates',
+    checkingUpdates: 'Checking…',
+    upToDateLabel: (v) => `Btype v${v} is up to date`,
+    updateAvailableTitle: (v) => `Btype v${v} is available`,
+    updateNowBtn: 'Update & Restart',
+    updatingBtn: 'Updating…',
+    downloadInstallerBtn: 'Download installer',
+    releaseNotesToggle: 'Release notes',
+    hideReleaseNotes: 'Hide notes',
+    updateStageDownloading: (pct) => `Downloading update (${pct}%)…`,
+    updateStageVerifying: 'Verifying SHA-256 integrity…',
+    updateStageInstalling: 'Installing update…',
+    updateStageRestarting: 'Restarting Btype…',
+    updateCheckFailedToast: 'Unable to check for updates right now',
+    updateInstallFailedToast: 'Update installation failed',
+    installKindLabel: (kind) => {
+      switch (kind) {
+        case 'windows_nsis':
+          return 'Windows Installer';
+        case 'windows_msi':
+          return 'Windows MSI';
+        case 'linux_appimage':
+          return 'Linux AppImage';
+        case 'linux_rpm':
+          return 'Linux RPM';
+        case 'linux_deb':
+          return 'Linux DEB';
+        default:
+          return 'Manual build';
+      }
+    },
   },
   common: {
     dismiss: 'Dismiss',
@@ -1037,9 +1182,66 @@ const FA: StudioStrings = {
     unbound: 'تنظیم نشده',
     clearBinding: 'پاک کردن',
     rightAlt: 'Alt راست',
+    rightCtrl: 'Ctrl راست',
+    rightShift: 'Shift راست',
     reservedConflict: (c) => `میانبر ${c} رزرو سیستم‌عامل است`,
     alreadyBoundPtt: (c) => `میانبر ${c} برای فشار برای گفتار تنظیم شده است`,
     alreadyBoundToggle: (c) => `میانبر ${c} برای حالت دوحالته تنظیم شده است`,
+    setupWizardBtn: 'تنظیم و تست میانبر',
+    statusActive: 'فعال در سراسر سیستم',
+    statusVerified: 'تاییدشده',
+    statusFailed: 'میانبر ثبت نشد',
+    statusPermissionNeeded: 'نیازمند دسترسی در Wayland لینوکس',
+    backendLabel: (backend) => {
+      switch (backend) {
+        case 'linux_evdev':
+          return 'ورودی سراسری لینوکس (evdev)';
+        case 'x11_global_shortcut':
+          return 'میانبر سراسری X11 لینوکس';
+        case 'windows_global_shortcut':
+          return 'میانبر سراسری ویندوز';
+        case 'windows_keystate':
+          return 'پایشگر مستقیم کلید ویندوز';
+        case 'cli_socket':
+          return 'سوکت خط فرمان سیستم';
+        case 'unavailable_evdev_permission':
+          return 'نیازمند دسترسی /dev/input';
+        default:
+          return 'ثبت نشده';
+      }
+    },
+    retryRegister: 'تلاش مجدد',
+    copyFixCommand: 'کپی دستور',
+    setupModal: {
+      title: 'تنظیم و تست میانبر دیکته',
+      subtitle:
+        'کلید میانبر دلخواهتان را انتخاب کنید و همین‌جا زنده‌ تستش کنید تا مطمئن شوید روی سیستم شما درست کار می‌کند.',
+      stepChooseMode: '۱. شیوه فعال‌سازی',
+      stepChooseKey: '۲. انتخاب کلید میانبر',
+      stepTestLive: '۳. تست زنده همین‌جا',
+      recordKeyBtn: 'برای ثبت کلید کلیک کنید',
+      recordingHint: 'ترکیب دلخواه یا Alt راست / Ctrl راست / F8 را بزنید (Esc برای لغو)',
+      presetsLabel: 'پیشنهادهای آماده',
+      testWaitingToggle: (key) =>
+        `الان کلید ${key} را بزنید تا از کارکرد سراسری میانبر مطمئن شویم.`,
+      testWaitingPtt: (key) =>
+        `الان کلید ${key} را لحظه‌ای نگه دارید و رها کنید تا فشار برای گفتار تایید شود.`,
+      testHoldingPtt: (key) => `در حال نگه داشتن ${key} — حالا رها کنید…`,
+      testVerifiedToggle: (key) =>
+        `کلید ${key} مستقیم از سیستم‌عامل دریافت و تایید شد! میانبر آماده است.`,
+      testVerifiedPtt: (key, holdMs) =>
+        `نگه داشتن و رها کردن ${key} تایید شد (${toFaDigits(holdMs)} میلی‌ثانیه)! آماده استفاده است.`,
+      testBlockedTitle: 'ثبت میانبر انجام نشد',
+      testWaylandPermissionHint:
+        'این دستور را یک بار در ترمینال اجرا کنید و یک بار خروج/ورود بزنید (یا دستور `btype --toggle` را در تنظیمات کیبورد سیستم ثبت کنید):',
+      testConflictHint:
+        'برنامه دیگری یا خود سیستم‌عامل این کلید را رزرو کرده است. یک کلید یا پیشنهاد دیگر انتخاب کنید.',
+      testAgain: 'تست دوباره',
+      finishBtn: 'ذخیره و شروع کار',
+      saveWithoutTestBtn: 'ذخیره بدون تست',
+      skipForNowBtn: 'بعداً یادآوری کن',
+      verifiedSavedToast: 'میانبر سراسری تایید و ذخیره شد',
+    },
     waylandPortal: 'پورتال Wayland',
     portalStatus: (raw) =>
       raw === 'active'
@@ -1135,6 +1337,41 @@ const FA: StudioStrings = {
     resetBtn: 'بازنشانی پیش‌فرض',
     confirmReset: 'تایید بازنشانی',
     resetToast: 'تنظیمات به حالت پیش‌فرض بازگشت',
+    updatesSection: 'به‌روزرسانی نرم‌افزار',
+    autoUpdateCheckTitle: 'بررسی خودکار نسخه‌های جدید',
+    autoUpdateCheckDesc: 'هنگام اجرا به‌صورت بی‌صدا GitHub Releases را بررسی می‌کند (دیکته صوتی کاملاً آفلاین می‌ماند)',
+    currentVersionLabel: 'نسخه فعلی',
+    checkUpdatesBtn: 'بررسی به‌روزرسانی',
+    checkingUpdates: 'در حال بررسی…',
+    upToDateLabel: (v) => `نسخه فعلی Btype (${toFaDigits(v)}) به‌روز است`,
+    updateAvailableTitle: (v) => `نسخه جدید Btype (${toFaDigits(v)}) آماده نصب است`,
+    updateNowBtn: 'به‌روزرسانی و راه‌اندازی مجدد',
+    updatingBtn: 'در حال به‌روزرسانی…',
+    downloadInstallerBtn: 'دانلود نصاب نسخه جدید',
+    releaseNotesToggle: 'تغییرات نسخه',
+    hideReleaseNotes: 'بستن جزئیات',
+    updateStageDownloading: (pct) => `در حال دانلود نسخه جدید (${toFaDigits(pct)}٪)…`,
+    updateStageVerifying: 'در حال بررسی اصالت فایل (SHA-256)…',
+    updateStageInstalling: 'در حال نصب نسخه جدید…',
+    updateStageRestarting: 'در حال راه‌اندازی مجدد Btype…',
+    updateCheckFailedToast: 'بررسی به‌روزرسانی در این لحظه ممکن نشد',
+    updateInstallFailedToast: 'نصب به‌روزرسانی ناموفق بود',
+    installKindLabel: (kind) => {
+      switch (kind) {
+        case 'windows_nsis':
+          return 'نصاب ویندوز';
+        case 'windows_msi':
+          return 'بسته MSI ویندوز';
+        case 'linux_appimage':
+          return 'AppImage لینوکس';
+        case 'linux_rpm':
+          return 'بسته RPM لینوکس';
+        case 'linux_deb':
+          return 'بسته DEB لینوکس';
+        default:
+          return 'نسخه توسعه‌دهنده';
+      }
+    },
   },
   common: {
     dismiss: 'بستن',

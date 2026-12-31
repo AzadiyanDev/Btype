@@ -20,8 +20,12 @@ import type {
   PostProcConfig,
   PostProcPreviewResult,
   SaveHistoryInput,
+  ShortcutStatus,
+  ShortcutTestEvent,
   SttConfig,
   TranscriptDelta,
+  UpdateInfo,
+  UpdateProgress,
 } from './types';
 
 /**
@@ -56,6 +60,9 @@ export const EVENT_TRANSCRIPT_UPDATE = 'btype://transcript-update';
 export const EVENT_INJECTION_NOTICE = 'btype://injection-notice';
 export const EVENT_CONFIG_UPDATED = 'btype://config-updated';
 export const EVENT_OVERLAY_LIFECYCLE = 'btype://overlay-lifecycle';
+export const EVENT_SHORTCUT_STATUS = 'btype://shortcut-status';
+export const EVENT_SHORTCUT_TEST_EVENT = 'btype://shortcut-test-event';
+export const EVENT_UPDATE_PROGRESS = 'btype://update-progress';
 
 export function isTauri(): boolean {
   return (
@@ -443,6 +450,64 @@ export async function setAutostartEnabled(enabled: boolean): Promise<boolean> {
   return invoke<boolean>('set_autostart_enabled', { enabled });
 }
 
+export async function getShortcutStatus(): Promise<ShortcutStatus> {
+  if (!isTauri()) {
+    return (await loadPreview()).getShortcutStatus();
+  }
+  return invoke<ShortcutStatus>('get_shortcut_status');
+}
+
+export async function retryShortcutRegistration(): Promise<ShortcutStatus> {
+  if (!isTauri()) {
+    return (await loadPreview()).getShortcutStatus();
+  }
+  return invoke<ShortcutStatus>('retry_shortcut_registration');
+}
+
+export async function setShortcutCapturePaused(paused: boolean): Promise<void> {
+  if (!isTauri()) {
+    (await loadPreview()).setShortcutCapturePaused(paused);
+    return;
+  }
+  await invoke<void>('set_shortcut_capture_paused', { paused });
+}
+
+export async function startShortcutTest(): Promise<ShortcutStatus> {
+  if (!isTauri()) {
+    return (await loadPreview()).startShortcutTest();
+  }
+  return invoke<ShortcutStatus>('start_shortcut_test');
+}
+
+export async function stopShortcutTest(): Promise<void> {
+  if (!isTauri()) {
+    (await loadPreview()).stopShortcutTest();
+    return;
+  }
+  await invoke<void>('stop_shortcut_test');
+}
+
+export async function getUpdateStatus(): Promise<UpdateInfo | null> {
+  if (!isTauri()) {
+    return (await loadPreview()).getUpdateStatus();
+  }
+  return invoke<UpdateInfo | null>('get_update_status');
+}
+
+export async function checkForUpdates(): Promise<UpdateInfo> {
+  if (!isTauri()) {
+    return (await loadPreview()).checkForUpdates();
+  }
+  return invoke<UpdateInfo>('check_for_updates');
+}
+
+export async function installUpdate(): Promise<string> {
+  if (!isTauri()) {
+    return (await loadPreview()).installUpdate();
+  }
+  return invoke<string>('install_update');
+}
+
 // ============================================================================
 // Typed Tauri v2 Events (`btype://` namespace)
 // ============================================================================
@@ -494,6 +559,39 @@ export async function onOverlayLifecycle(
     return (await loadPreview()).on(EVENT_OVERLAY_LIFECYCLE, handler);
   }
   return listen<OverlayLifecycleEvent>(EVENT_OVERLAY_LIFECYCLE, (e) =>
+    handler(e.payload),
+  );
+}
+
+export async function onShortcutStatus(
+  handler: (status: ShortcutStatus) => void,
+): Promise<UnlistenFn> {
+  if (!isTauri()) {
+    return (await loadPreview()).on(EVENT_SHORTCUT_STATUS, handler);
+  }
+  return listen<ShortcutStatus>(EVENT_SHORTCUT_STATUS, (e) =>
+    handler(e.payload),
+  );
+}
+
+export async function onShortcutTestEvent(
+  handler: (event: ShortcutTestEvent) => void,
+): Promise<UnlistenFn> {
+  if (!isTauri()) {
+    return (await loadPreview()).on(EVENT_SHORTCUT_TEST_EVENT, handler);
+  }
+  return listen<ShortcutTestEvent>(EVENT_SHORTCUT_TEST_EVENT, (e) =>
+    handler(e.payload),
+  );
+}
+
+export async function onUpdateProgress(
+  handler: (progress: UpdateProgress) => void,
+): Promise<UnlistenFn> {
+  if (!isTauri()) {
+    return (await loadPreview()).on(EVENT_UPDATE_PROGRESS, handler);
+  }
+  return listen<UpdateProgress>(EVENT_UPDATE_PROGRESS, (e) =>
     handler(e.payload),
   );
 }

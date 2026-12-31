@@ -25,7 +25,7 @@ const STATE_UNAVAILABLE: u8 = 2;
 
 const RETRY_COOLDOWN: Duration = Duration::from_secs(5);
 const STARTUP_TIMEOUT: Duration = Duration::from_millis(1500);
-const CMD_TIMEOUT: Duration = Duration::from_millis(350);
+const CMD_TIMEOUT: Duration = Duration::from_millis(450);
 const SHUTDOWN_WAIT_TIMEOUT: Duration = Duration::from_millis(200);
 
 static IBUS_STATE: AtomicU8 = AtomicU8::new(STATE_UNKNOWN);

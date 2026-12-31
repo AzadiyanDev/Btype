@@ -158,6 +158,38 @@ export interface ShortcutsConfig {
   toggleDictation: string;
   pushToTalk: string | null;
   mode: DictationMode;
+  setupCompleted: boolean;
+  verifiedAtMs: number | null;
+}
+
+export type ShortcutBackend =
+  | 'linux_evdev'
+  | 'x11_global_shortcut'
+  | 'windows_global_shortcut'
+  | 'windows_keystate'
+  | 'cli_socket'
+  | 'unavailable_evdev_permission'
+  | 'unconfigured'
+  | 'registration_failed'
+  | string;
+
+export interface ShortcutStatus {
+  registered: boolean;
+  backend: ShortcutBackend;
+  activeShortcut: string;
+  mode: DictationMode;
+  error: string | null;
+  remediation: string | null;
+  evdevAccessible: boolean;
+  waylandPortalStatus: string;
+}
+
+export interface ShortcutTestEvent {
+  phase: 'pressed' | 'released' | 'verified';
+  shortcut: string;
+  mode: DictationMode;
+  backend: ShortcutBackend;
+  holdMs: number;
 }
 
 export interface InjectionConfig {
@@ -180,6 +212,43 @@ export interface UiConfig {
   startMinimizedToTray: boolean;
 }
 
+export interface UpdatesConfig {
+  autoCheck: boolean;
+}
+
+export type InstallKind =
+  | 'windows_nsis'
+  | 'windows_msi'
+  | 'linux_appimage'
+  | 'linux_rpm'
+  | 'linux_deb'
+  | 'manual';
+
+export interface UpdateInfo {
+  currentVersion: string;
+  latestVersion: string;
+  updateAvailable: boolean;
+  releaseName: string;
+  releaseNotes: string;
+  releaseUrl: string;
+  publishedAt: string | null;
+  installKind: InstallKind;
+  autoInstallSupported: boolean;
+  assetName: string | null;
+  assetUrl: string | null;
+  assetSizeBytes: number;
+  checksumUrl: string | null;
+  checkedAtMs: number;
+}
+
+export interface UpdateProgress {
+  stage: 'downloading' | 'verifying' | 'installing' | 'restarting' | string;
+  downloadedBytes: number;
+  totalBytes: number;
+  percent: number;
+  message: string;
+}
+
 export interface AppConfig {
   version: number;
   audio: AudioConfig;
@@ -189,6 +258,7 @@ export interface AppConfig {
   injection: InjectionConfig;
   history: HistoryConfig;
   ui: UiConfig;
+  updates: UpdatesConfig;
 }
 
 export interface AppConfigPatch {
@@ -199,6 +269,7 @@ export interface AppConfigPatch {
   injection?: Partial<InjectionConfig>;
   history?: Partial<HistoryConfig>;
   ui?: Partial<UiConfig>;
+  updates?: Partial<UpdatesConfig>;
 }
 
 export interface EngineStatus {
@@ -340,6 +411,8 @@ export const DEFAULT_APP_CONFIG: AppConfig = {
     toggleDictation: 'Alt+Space',
     pushToTalk: null,
     mode: 'toggle',
+    setupCompleted: false,
+    verifiedAtMs: null,
   },
   injection: {
     mode: 'auto_type',
@@ -357,6 +430,9 @@ export const DEFAULT_APP_CONFIG: AppConfig = {
     language: 'en',
     theme: 'dark',
     startMinimizedToTray: false,
+  },
+  updates: {
+    autoCheck: true,
   },
 };
 
@@ -381,5 +457,8 @@ export function mergeAppConfig(base: AppConfig, patch: AppConfigPatch): AppConfi
       ? { ...base.history, ...patch.history }
       : base.history,
     ui: patch.ui ? { ...base.ui, ...patch.ui } : base.ui,
+    updates: patch.updates
+      ? { ...base.updates, ...patch.updates }
+      : base.updates,
   };
 }

@@ -232,18 +232,41 @@ pub struct ShortcutsSettings {
     pub toggle_dictation: String,
     pub push_to_talk: Option<String>,
     pub mode: DictationMode,
+    pub setup_completed: bool,
+    pub verified_at_ms: Option<i64>,
 }
 
 impl ShortcutsSettings {
-    pub fn active_label(&self) -> &str {
+    pub fn active_binding(&self) -> &str {
         if self.mode == DictationMode::PushToTalk {
-            match self.push_to_talk.as_deref() {
-                Some("AltRight") => return "Hold Right Alt",
-                Some(key) if !key.is_empty() => return key,
-                _ => {}
+            if let Some(key) = self.push_to_talk.as_deref().map(str::trim) {
+                if !key.is_empty() {
+                    return key;
+                }
             }
         }
         self.toggle_dictation.trim()
+    }
+
+    pub fn active_label(&self) -> &str {
+        let binding = self.active_binding();
+        if self.mode == DictationMode::PushToTalk {
+            match binding {
+                "AltRight" => return "Hold Right Alt",
+                "ControlRight" => return "Hold Right Ctrl",
+                "ShiftRight" => return "Hold Right Shift",
+                other if !other.is_empty() => return other,
+                _ => {}
+            }
+        } else {
+            match binding {
+                "AltRight" => return "Right Alt",
+                "ControlRight" => return "Right Ctrl",
+                "ShiftRight" => return "Right Shift",
+                _ => {}
+            }
+        }
+        binding
     }
 }
 
@@ -257,6 +280,8 @@ impl Default for ShortcutsSettings {
             } else {
                 DictationMode::Toggle
             },
+            setup_completed: false,
+            verified_at_ms: None,
         }
     }
 }
@@ -320,6 +345,18 @@ impl Default for UiSettings {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct UpdatesSettings {
+    pub auto_check: bool,
+}
+
+impl Default for UpdatesSettings {
+    fn default() -> Self {
+        Self { auto_check: true }
+    }
+}
+
 impl InjectionSettings {
     /// Resolves `"auto"` commit granularity according to the active injection mode.
     pub fn resolved_commit_granularity(&self) -> CommitGranularity {
@@ -347,6 +384,7 @@ pub struct AppConfig {
     pub injection: InjectionSettings,
     pub history: HistorySettings,
     pub ui: UiSettings,
+    pub updates: UpdatesSettings,
 }
 
 impl Default for AppConfig {
@@ -360,6 +398,7 @@ impl Default for AppConfig {
             injection: InjectionSettings::default(),
             history: HistorySettings::default(),
             ui: UiSettings::default(),
+            updates: UpdatesSettings::default(),
         }
     }
 }
@@ -497,14 +536,32 @@ impl AppConfig {
         }
 
         if let Some(sc) = patch.shortcuts {
+            let mut binding_changed = false;
             if let Some(v) = sc.toggle_dictation {
+                if self.shortcuts.toggle_dictation != v {
+                    binding_changed = true;
+                }
                 self.shortcuts.toggle_dictation = v;
             }
             if let Some(v) = sc.push_to_talk {
+                if self.shortcuts.push_to_talk != v {
+                    binding_changed = true;
+                }
                 self.shortcuts.push_to_talk = v;
             }
             if let Some(v) = sc.mode {
+                if self.shortcuts.mode != v {
+                    binding_changed = true;
+                }
                 self.shortcuts.mode = v;
+            }
+            if let Some(v) = sc.setup_completed {
+                self.shortcuts.setup_completed = v;
+            }
+            if let Some(v) = sc.verified_at_ms {
+                self.shortcuts.verified_at_ms = v;
+            } else if binding_changed {
+                self.shortcuts.verified_at_ms = None;
             }
         }
 
@@ -547,6 +604,12 @@ impl AppConfig {
             }
             if let Some(v) = u.start_minimized_to_tray {
                 self.ui.start_minimized_to_tray = v;
+            }
+        }
+
+        if let Some(up) = patch.updates {
+            if let Some(v) = up.auto_check {
+                self.updates.auto_check = v;
             }
         }
 
@@ -619,6 +682,9 @@ pub struct ShortcutsSettingsPatch {
     #[serde(default, deserialize_with = "deserialize_nullable")]
     pub push_to_talk: Option<Option<String>>,
     pub mode: Option<DictationMode>,
+    pub setup_completed: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    pub verified_at_ms: Option<Option<i64>>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -650,6 +716,12 @@ pub struct UiSettingsPatch {
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
+pub struct UpdatesSettingsPatch {
+    pub auto_check: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
 pub struct AppConfigPatch {
     pub audio: Option<AudioSettingsPatch>,
     pub stt: Option<SttSettingsPatch>,
@@ -658,6 +730,7 @@ pub struct AppConfigPatch {
     pub injection: Option<InjectionSettingsPatch>,
     pub history: Option<HistorySettingsPatch>,
     pub ui: Option<UiSettingsPatch>,
+    pub updates: Option<UpdatesSettingsPatch>,
 }
 
 /// Returns `$XDG_CONFIG_HOME/btype/config.json` (Linux) or `%APPDATA%/btype/config.json` (Windows).
@@ -944,5 +1017,30 @@ mod tests {
         assert_eq!(reloaded, cfg);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shortcuts_setup_fields_default_safely_and_clear_verified_on_rebind() {
+        let mut cfg = AppConfig::default();
+        assert!(!cfg.shortcuts.setup_completed);
+        assert!(cfg.shortcuts.verified_at_ms.is_none());
+
+        let verify_patch: AppConfigPatch = serde_json::from_str(
+            r#"{ "shortcuts": { "setupCompleted": true, "verifiedAtMs": 1735600000000 } }"#,
+        )
+        .expect("parse verify patch");
+        cfg.apply_patch(verify_patch);
+        assert!(cfg.shortcuts.setup_completed);
+        assert_eq!(cfg.shortcuts.verified_at_ms, Some(1_735_600_000_000));
+
+        // Rebinding toggleDictation without explicit verifiedAtMs clears stale verification timestamp
+        let rebind_patch: AppConfigPatch = serde_json::from_str(
+            r#"{ "shortcuts": { "toggleDictation": "Ctrl+Shift+Space" } }"#,
+        )
+        .expect("parse rebind patch");
+        cfg.apply_patch(rebind_patch);
+        assert_eq!(cfg.shortcuts.toggle_dictation, "Ctrl+Shift+Space");
+        assert!(cfg.shortcuts.verified_at_ms.is_none());
+        assert!(cfg.shortcuts.setup_completed);
     }
 }

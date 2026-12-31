@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v1.1.0)'
+        description: 'Release tag (e.g. v1.2.0)'
         required: false
-        default: 'v1.1.0'
+        default: 'v1.2.0'
 
 permissions:
   contents: write
@@ -81,27 +81,94 @@ jobs:
           cargo clippy --workspace --all-targets -- -D warnings
           pnpm --dir apps/desktop typecheck
 
+      - name: Configure Windows Authenticode signing (Azure Trusted Signing or PKCS#12)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ secrets.AZURE_SIGNING_PROFILE }}
+          WINDOWS_CERTIFICATE_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_BASE64 }}
+        run: |
+          $signScript = (Resolve-Path "scripts/sign-windows.ps1").Path
+          $signingEnabled = $false
+
+          if ($env:AZURE_SIGNING_ENDPOINT -and $env:AZURE_SIGNING_ACCOUNT -and $env:AZURE_SIGNING_PROFILE) {
+            Write-Host "Configuring Microsoft Azure Trusted Signing..."
+            $dlibDir = Join-Path $env:RUNNER_TEMP "azure-trusted-signing"
+            New-Item -ItemType Directory -Force -Path $dlibDir | Out-Null
+            nuget install Microsoft.Trusted.Signing.Client -OutputDirectory $dlibDir -NonInteractive
+            $dlib = Get-ChildItem -Path $dlibDir -Filter "Azure.CodeSigning.Dlib.dll" -Recurse |
+              Where-Object { $_.FullName -match 'x64' } |
+              Select-Object -First 1
+            if (-not $dlib) {
+              throw "Failed to locate x64 Azure.CodeSigning.Dlib.dll"
+            }
+            "AZURE_SIGNING_DLIB=$($dlib.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            $signingEnabled = $true
+          }
+          elseif ($env:WINDOWS_CERTIFICATE_BASE64) {
+            Write-Host "Configuring PKCS#12 Authenticode certificate..."
+            $pfxPath = Join-Path $env:RUNNER_TEMP "btype-codesign.pfx"
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE_BASE64))
+            "WINDOWS_CERTIFICATE_PATH=$pfxPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            $signingEnabled = $true
+          }
+          else {
+            Write-Warning "No Windows code-signing secrets configured. Installers will be unsigned and may trigger Windows SmartScreen. See docs/windows-code-signing.md."
+          }
+
+          if ($signingEnabled) {
+            $cfgPath = Join-Path $env:RUNNER_TEMP "tauri-signing-override.json"
+            $cfgJson = @{
+              bundle = @{
+                windows = @{
+                  signCommand = @{
+                    cmd  = "pwsh"
+                    args = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $signScript, "%1")
+                  }
+                }
+              }
+            } | ConvertTo-Json -Depth 6
+            [System.IO.File]::WriteAllText($cfgPath, $cfgJson, [System.Text.UTF8Encoding]::new($false))
+            $cfgForward = $cfgPath -replace '\\', '/'
+            "TAURI_EXTRA_ARGS=--config $cfgForward" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            "WINDOWS_SIGNING_ACTIVE=true" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          }
+          else {
+            "TAURI_EXTRA_ARGS=" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            "WINDOWS_SIGNING_ACTIVE=false" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          }
+
       - name: Build & Publish Btype Installers
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ secrets.AZURE_SIGNING_PROFILE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
         with:
           projectPath: apps/desktop
-          tagName: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag || 'v1.1.0' }}
-          releaseName: 'Btype ${{ github.ref_type == ''tag'' && github.ref_name || inputs.tag || ''v1.1.0'' }}'
+          tagName: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag || 'v1.2.0' }}
+          releaseName: 'Btype ${{ github.ref_type == ''tag'' && github.ref_name || inputs.tag || ''v1.2.0'' }}'
           releaseBody: |
-            ## Btype v1.1.0 — Zero-Stall Real-Time Streaming, Pro Persian & English Typography & Power-User Settings
+            ## Btype v1.2.0 — Universal In-App Auto-Updater, Cross-Platform Shortcut Setup & Live Verification, Real-Time PTT Typing & Overlay Anchor Fix
 
             All installers bundle the **Persian (`fa.tzf.gz`)**, **Bilingual English + Persian (`en-fa.tzf.gz`)**, and **Silero VAD (`silero_vad.onnx.gz`)** models for 100% offline dictation right after installation.
 
-            ### What's New in v1.1.0
-            - **Zero-Stall Real-Time Streaming & Direct Typing:** Frontier-anchored prefix stabilizer with 240 ms dwell promotion and proactive silence rollover, session-pinned `IBus` engine (`< 5 ms` begin, zero focus steal / zero clipboard pollution), non-blocking chunk coalescing, safe Right Alt Push-to-Talk deferred flush, warm DSP + RNNoise reuse, and a React-free `< 26 KB` WebGL2 Liquid Ring overlay.
-            - **Complete Persian & English Editorial Rules (`O(n)`, zero-regex, idempotent):**
-              - **Persian:** ZWNJ (`نیم‌فاصله`) prefixes/suffixes/verbs, Academy compound words (`به‌طور`, `هیچ‌کس`, `بی‌دلیل`, `برنامه‌نویسی`, `نرم‌افزار`), invisible/tatweel cleanup, context-aware Persian punctuation (`،؛؟`), and balanced `«»` / `()` spacing.
-              - **English:** Sentence/newline/`"I"` capitalization (protecting URLs, `camelCase`, `snake_case`, versions, paths, and CLI flags), unambiguous contractions (`dont` → `don't`), 130+ canonical tech vocabulary terms (`GitHub`, `TypeScript`, `PostgreSQL`, `FastAPI`, `Kubernetes`), smart `?`/`؟`/`.` auto end-punctuation, and hesitation/stutter cleanup that preserves Persian reduplications and phone numbers/OTPs.
-            - **4 Curated Writing Style Profiles:** Switch instantly between **Standard**, **Formal**, **Casual**, and **Code** from Studio, Live Studio, or the System Tray.
-            - **30+ Bilingual Voice Commands:** Spoken punctuation, balanced quotes/guillemets/brackets, bullets, tabs, headings, and new paragraphs in both Persian and English.
-            - **Power-User Settings & Workbench:** Live Rust-backed Formatting Sandbox, Custom Replacements starter packs (`Persian Tech`, `Persian Formal`, `English Dev`) with JSON import/export, Decoding Speed/Accuracy profiles (`Fastest`, `Balanced`, `Max Accuracy`), native Launch-at-Login autostart (Linux XDG & Windows HKCU), full Config JSON export/import, live word/char/WPM stats, and one-click Re-format in Live Studio.
+            ### What's New in v1.2.0
+            - **Universal In-App Auto-Updater:** Automatically checks GitHub Releases on startup (configurable in General settings) and performs one-click, SHA-256-verified updates & relaunches across **Windows (`.exe` / `.msi`)**, **Linux AppImage**, **Fedora/RHEL (`.rpm`)**, and **Ubuntu/Debian (`.deb`)** — while voice recognition remains 100% offline.
+            - **Reliable Cross-Platform Global Shortcuts + First-Launch Setup & Live Verification:**
+              - Generalized privacy-preserving Linux `evdev` engine supporting any Toggle or Push-to-Talk shortcut (combos and standalone keys like `Right Alt`, `Right Ctrl`, `F8`) across Wayland & X11.
+              - Windows `RegisterHotKey` + targeted `GetAsyncKeyState` engine (zero `WH_KEYBOARD_LL` hooks) with AltGr support and standalone modifier tap detection.
+              - Bilingual first-launch **Shortcut Setup & Live Verification** dialog that tests your chosen shortcut through the real OS backend before saving, plus live status diagnostics and remediation in Settings.
+            - **Restored Live Streaming Push-to-Talk Typing:** Removed whole-utterance Tier-2 deferral on Linux Wayland and tuned IBus activation timeouts so dictated words type live in real time into Electron apps (T3 Code, VS Code, Chrome), browsers, and terminals while speaking.
+            - **Fixed Floating Liquid Ring Center-Jump:** Always applies and reinforces the configured screen anchor across hide/show cycles so GNOME/Mutter never yanks the ring to screen center.
+            - **Windows Authenticode Code-Signing & Checksums Pipeline:** Added publisher metadata (`AzadiyanDev`), SHA-256 + RFC 3161 signing support (Azure Trusted Signing & PKCS#12), and published `SHA256SUMS` files for every release.
 
             ### Downloads
             - **Windows 10/11:** Download `Btype_*_x64-setup.exe` (recommended) or `.msi` and run the installer.
@@ -110,4 +177,48 @@ jobs:
             - **Universal Linux:** Download `Btype_*_amd64.AppImage`, `chmod +x`, and launch.
           releaseDraft: false
           prerelease: false
-          args: --bundles ${{ matrix.bundles }}
+          args: --bundles ${{ matrix.bundles }} ${{ env.TAURI_EXTRA_ARGS }}
+
+      - name: Clean up temporary Windows signing certificate
+        if: always() && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if ($env:WINDOWS_CERTIFICATE_PATH -and (Test-Path -LiteralPath $env:WINDOWS_CERTIFICATE_PATH)) {
+            Remove-Item -LiteralPath $env:WINDOWS_CERTIFICATE_PATH -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Verify signed Windows artifacts
+        if: success() && runner.os == 'Windows' && env.WINDOWS_SIGNING_ACTIVE == 'true'
+        shell: pwsh
+        run: |
+          $bundleDir = "target/release/bundle"
+          $installers = @(Get-ChildItem -Path $bundleDir -Include *.exe,*.msi -Recurse -ErrorAction Stop)
+          if ($installers.Count -eq 0) {
+            throw "No Windows installers found under $bundleDir to verify"
+          }
+          foreach ($file in $installers) {
+            $sig = Get-AuthenticodeSignature -LiteralPath $file.FullName
+            if ($sig.Status -ne 'Valid') {
+              throw "Authenticode signature check failed for $($file.Name): $($sig.Status)"
+            }
+            Write-Host "Verified valid Authenticode signature: $($file.Name) ($($sig.SignerCertificate.Subject))"
+          }
+
+      - name: Generate and publish SHA-256 checksums
+        if: success()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag || 'v1.2.0' }}
+        run: |
+          OUT="SHA256SUMS-${{ runner.os }}.txt"
+          : > "$OUT"
+          if [ -d target/release/bundle ]; then
+            while IFS= read -r -d '' file; do
+              (cd "$(dirname "$file")" && sha256sum "$(basename "$file")") >> "$OUT"
+            done < <(find target/release/bundle -type f \( -name '*.exe' -o -name '*.msi' -o -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' \) -print0)
+          fi
+          if [ -s "$OUT" ]; then
+            cat "$OUT"
+            gh release upload "$RELEASE_TAG" "$OUT" --clobber || true
+          fi
